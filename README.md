@@ -17,6 +17,7 @@ It combines Apple's native **Neural Engine `Vision` pose framework**, acoustic b
   - **Freeze-Frame Telestrator** (toggle AI overlays on/off + draw custom lines, arrows, circles, and 3-point protractor angles).
   - **Slow-Mo Video Scrubber (`0.12×`–`1.0×` + `-1f`/`+1f` frame-stepping)** with live progressive SVG swing-path arcs.
   - **Side-by-Side Synchronized Compare** against Tour benchmarks or your pinned ★ Reference Swing.
+  - **Pro Tour Comps**: one-click compare against analyzed Tour pro swings (DTL & Face-On) with a live similarity grade, tempo ratio, and angle-by-angle deltas.
 
 ---
 
