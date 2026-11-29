@@ -19,6 +19,14 @@ It combines Apple's native **Neural Engine `Vision` pose framework**, acoustic b
   - **Side-by-Side Synchronized Compare** against Tour benchmarks or your pinned ★ Reference Swing.
   - **Pro Tour Comps**: one-click compare against analyzed Tour pro swings (DTL & Face-On) with a live similarity grade, tempo ratio, and angle-by-angle deltas.
 
+- **Practice Sessions & Coaching Reports**: drop 2+ clips to create a session. Clips upload one by one and are analyzed in the background, then Grooved writes a session report — what's working (positive reinforcement first), one or two focus areas with drills, external-focus swing thoughts and next-session targets, a variance-from-Tour chart, a swing-by-swing table and an evidence-based practice plan with cited sources. Reports export as a standalone HTML file.
+- **Objective Tour-norm scoring**: every measurement becomes a z-score against a Tour norm (the published Tour window = middle 90% of Tour players), scored as `100 · e^(−z²/8)` — a typical Tour swing averages ~89. Sessions add bias, swing-to-swing spread, Tour-window hit rate, 95% confidence intervals and trend, with tracking failures and statistical outliers (modified z > 3.5) left out. See `backend/norms.py`.
+
+---
+
+## Studio shortcuts
+`G` Library · `E` Analyze · `C` Compare · `R` Report · `Tab` hide panels · `O` overlays · `←/→` positions or frames · `↑/↓` previous/next swing · `Space` play/pause · `Esc` stop drawing
+
 ---
 
 ## Requirements (macOS Apple Silicon)
@@ -47,5 +55,8 @@ python3 backend/server.py --port 8420
 - `engine/SwingVisionEngine.swift` — Apple `Vision` (`VNDetectHumanBodyPoseRequest`) + `AVFoundation` acoustic transient + golf ball + Viterbi shaft/clubhead tracker.
 - `backend/analyzer.py` — P1–P9 biomechanical detector, Tour corridor & Reference Swing grading engine, and drill prescriptions.
 - `backend/telestrator.py` — 2× supersampled anti-aliased freeze-frame telestrator renderer.
-- `backend/server.py` — Multi-threaded local HTTP Range media & analysis server.
+- `backend/norms.py` — Tour norms, z-score scoring model and the evidence library.
+- `backend/session_report.py` — Session statistics and the coaching report.
+- `backend/coaching_kb.py` — Drills, cues and rationale per measurement.
+- `backend/server.py` — Multi-threaded local HTTP Range media server, session queue and API.
 - `frontend/` — Interactive studio UI (`index.html`, `styles.css`, `app.js`).

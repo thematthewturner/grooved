@@ -3,131 +3,189 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Grooved — Golf Swing Studio</title>
+  <title>Grooved</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <!-- Line icon set (24px grid, 1.6 stroke) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="i-brand" viewBox="0 0 24 24"><path d="M4.5 18.5A9.5 9.5 0 0 1 19.5 7" /><circle cx="19.5" cy="7" r="1.6" fill="currentColor" stroke="none" /><path d="M3 21h8" /></symbol>
+      <symbol id="i-import" viewBox="0 0 24 24"><path d="M12 3.5v11M7.5 10l4.5 4.5L16.5 10M4.5 16.5V20h15v-3.5" /></symbol>
+      <symbol id="i-panel-left" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M9.5 4.5v15" /></symbol>
+      <symbol id="i-panel-right" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2" /><path d="M14.5 4.5v15" /></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 4 3.5 8.5 12 13l8.5-4.5L12 4Z" /><path d="m3.5 12.5 8.5 4.5 8.5-4.5" /><path d="m3.5 16.5 8.5 4.5 8.5-4.5" /></symbol>
+      <symbol id="i-cursor" viewBox="0 0 24 24"><path d="M6 4l12 7-5.2 1.5L10.5 18 6 4Z" /></symbol>
+      <symbol id="i-line" viewBox="0 0 24 24"><path d="M5 19 19 5" /><circle cx="5" cy="19" r="1.3" fill="currentColor" /><circle cx="19" cy="5" r="1.3" fill="currentColor" /></symbol>
+      <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M11 5h8v8" /></symbol>
+      <symbol id="i-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" /></symbol>
+      <symbol id="i-angle" viewBox="0 0 24 24"><path d="M4 19.5h16M4 19.5 15 6" /><path d="M10 19.5a6 6 0 0 0-2.1-4.6" /></symbol>
+      <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14 4.5 9.5 9 5" /><path d="M4.5 9.5H15a4.5 4.5 0 0 1 0 9h-3" /></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M10 11v6M14 11v6M6.5 7l.8 12.5h9.4L17.5 7M9.5 7V4.5h5V7" /></symbol>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7.5 10.5 12 15l4.5-4.5M5 19.5h14" /></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor" /></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><rect x="7" y="5.5" width="3.5" height="13" rx="1" fill="currentColor" /><rect x="13.5" y="5.5" width="3.5" height="13" rx="1" fill="currentColor" /></symbol>
+      <symbol id="i-step-back" viewBox="0 0 24 24"><path d="M17.5 6v12L9 12l8.5-6Z" /><path d="M6.5 6v12" /></symbol>
+      <symbol id="i-step-fwd" viewBox="0 0 24 24"><path d="M6.5 6v12L15 12 6.5 6Z" /><path d="M17.5 6v12" /></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 4 2.4 5 5.4.7-4 3.7 1 5.4L12 16.2l-4.8 2.6 1-5.4-4-3.7 5.4-.7L12 4Z" /></symbol>
+      <symbol id="i-swap" viewBox="0 0 24 24"><path d="M5 8.5h13.5M15 5l3.5 3.5L15 12M19 15.5H5.5M9 12l-3.5 3.5L9 19" /></symbol>
+      <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M5 19h3.5L18.5 9 15 5.5 5 15.5V19Z" /><path d="m13 7.5 3.5 3.5" /></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5.5 12.5 4 4 9-9.5" /></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.5 20.5 19h-17L12 4.5Z" /><path d="M12 10v4M12 16.8v.2" /></symbol>
+      <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="4" /><circle cx="12" cy="12" r=".8" fill="currentColor" /></symbol>
+      <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2" /><circle cx="9" cy="10" r="1.5" /><path d="m20.5 15.5-5-5L7 19" /></symbol>
+      <symbol id="i-video" viewBox="0 0 24 24"><rect x="3.5" y="6.5" width="12" height="11" rx="2" /><path d="m15.5 10.5 5-3v9l-5-3" /></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
+      <symbol id="i-flag" viewBox="0 0 24 24"><path d="M6 20.5V4M6 4.5h11l-2.5 4 2.5 4H6" /></symbol>
+    </defs>
+  </svg>
+
   <header class="topbar">
     <div class="brand">
-      <div class="brand-icon">⛳</div>
-      <div>
-        <h1>Grooved</h1>
-        <div class="brand-sub">Apple Silicon Vision • P1–P9 Telestrator &amp; Tour Biomechanics</div>
-      </div>
+      <svg class="icon brand-icon"><use href="#i-brand" /></svg>
+      <span>Grooved</span>
     </div>
 
-    <div class="mode-tabs">
-      <button class="mode-tab active" data-mode="freeze">📸 Freeze-Frame Telestrator</button>
-      <button class="mode-tab" data-mode="video">🎥 Slow-Mo Video + Live Arcs</button>
-      <button class="mode-tab" data-mode="compare">⚖️ Side-by-Side Compare</button>
-    </div>
+    <nav class="modules" id="moduleNav">
+      <button class="module" data-module="library" title="Library (G)">Library</button>
+      <button class="module active" data-module="analyze" title="Analyze (E)">Analyze</button>
+      <button class="module" data-module="compare" title="Compare (C)">Compare</button>
+      <button class="module" data-module="report" title="Session report (R)">Report</button>
+    </nav>
 
-    <div class="topbar-actions">
-      <button class="tool-btn" id="btnExportFrame" title="Save annotated PNG of current view">⬇ Save Marked Frame</button>
+    <div class="top-actions">
+      <button class="btn" id="btnImport" title="Import swing videos — 2 or more become a session">
+        <svg class="icon"><use href="#i-import" /></svg><span>Import</span>
+      </button>
+      <span class="divider"></span>
+      <button class="icon-btn" id="btnToggleLeft" title="Show / hide left panel (Tab hides both)">
+        <svg class="icon"><use href="#i-panel-left" /></svg>
+      </button>
+      <button class="icon-btn" id="btnToggleRight" title="Show / hide right panel">
+        <svg class="icon"><use href="#i-panel-right" /></svg>
+      </button>
     </div>
   </header>
 
-  <main class="workspace">
-    <!-- Left Sidebar: Batch Upload + Session Summary + Swing Library -->
-    <aside class="sidebar">
-      <div class="upload-zone" id="uploadZone">
-        <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mov,.mp4,.m4v" multiple class="hidden" />
-        <div class="upload-title">+ Drop OnForm Slow-Mo Videos</div>
-        <div class="upload-sub">Batch analyze .mov / .mp4 locally on Mac</div>
-        <div class="upload-controls" onclick="event.stopPropagation()">
-          <select id="uploadHandedness" class="mini-select" title="Golfer Handedness">
-            <option value="RH" selected>Right-Handed</option>
-            <option value="LH">Left-Handed</option>
-          </select>
-          <select id="uploadView" class="mini-select" title="Camera Angle">
-            <option value="AUTO" selected>Auto View (DTL/FO)</option>
-            <option value="DTL">Force DTL</option>
-            <option value="FO">Force Face-On</option>
-          </select>
+  <main class="workspace" id="workspace">
+    <aside class="panel left" id="leftPanel">
+      <section class="panel-section">
+        <div class="section-title">Import settings</div>
+        <div class="field-row">
+          <label>Golfer</label>
+          <div class="segmented" id="segHanded">
+            <button data-value="RH" class="active">Right</button>
+            <button data-value="LH">Left</button>
+          </div>
         </div>
-      </div>
+        <div class="field-row">
+          <label>Camera</label>
+          <div class="segmented" id="segView">
+            <button data-value="AUTO" class="active">Auto</button>
+            <button data-value="DTL">DTL</button>
+            <button data-value="FO">Face-on</button>
+          </div>
+        </div>
+      </section>
 
-      <div class="session-summary" id="sessionSummary"></div>
-
-      <div class="filter-bar">
-        <button class="filter-pill active" data-filter="ALL">All</button>
-        <button class="filter-pill" data-filter="DTL">DTL</button>
-        <button class="filter-pill" data-filter="FO">Face-On</button>
-      </div>
-
-      <div class="swing-list" id="swingList"></div>
+      <section class="panel-section grow">
+        <div class="section-title">Collections</div>
+        <div class="collection-list" id="collectionList"></div>
+        <div class="section-title sub">Sessions</div>
+        <div class="collection-list" id="sessionList"></div>
+      </section>
     </aside>
 
-    <!-- Center Stage: Telestrator Canvas, Freeze Frames, Slow-Mo Scrubber & P1-P9 Bar -->
-    <section class="stage">
-      <div class="telestrator-toolbar">
-        <div class="tool-group" id="overlayToggleGroup">
-          <button class="tool-btn active" id="btnToggleMarkup">✨ AI Overlays: ON</button>
-        </div>
+    <section class="center">
+      <div class="stage" id="stage">
+        <!-- Library grid -->
+        <div class="grid-view hidden" id="gridView"></div>
 
-        <div class="tool-group" id="drawToolsGroup">
-          <button class="tool-btn active" data-tool="none" title="Navigate">🖱 View</button>
-          <button class="tool-btn" data-tool="line" title="Draw Plane / Alignment Line">📏 Line</button>
-          <button class="tool-btn" data-tool="arrow" title="Draw Swing Direction Arrow">↗ Arrow</button>
-          <button class="tool-btn" data-tool="circle" title="Draw Head / Hip Box Circle">⭕ Circle</button>
-          <button class="tool-btn" data-tool="angle" title="3-Click Protractor Angle Tool">📐 Angle</button>
-          <div class="color-dot active" data-color="#38bdf8" style="background:#38bdf8"></div>
-          <div class="color-dot" data-color="#fbbf24" style="background:#fbbf24"></div>
-          <div class="color-dot" data-color="#10b981" style="background:#10b981"></div>
-          <div class="color-dot" data-color="#f43f5e" style="background:#f43f5e"></div>
-          <button class="tool-btn" id="btnUndoDraw" title="Undo last drawing">↩</button>
-          <button class="tool-btn" id="btnClearDraw" title="Clear manual drawings">🗑</button>
-        </div>
-
-        <div class="tool-group hidden" id="speedGroup">
-          <button class="tool-btn" id="btnStepBack" title="Previous Frame (Left Arrow)">⏮ -1f</button>
-          <button class="tool-btn" id="btnPlayPause" title="Play / Pause (Space)">▶ Play</button>
-          <button class="tool-btn" id="btnStepFwd" title="Next Frame (Right Arrow)">+1f ⏭</button>
-          <select id="speedSelect" class="mini-select">
-            <option value="0.12">0.12× Ultra Slow</option>
-            <option value="0.25" selected>0.25× Slow-Mo</option>
-            <option value="0.5">0.50× Half</option>
-            <option value="1.0">1.00× Real</option>
-          </select>
-        </div>
-      </div>
-
-      <div class="comp-quick-bar hidden" id="compQuickBar"></div>
-
-      <div class="canvas-viewport" id="canvasViewport">
-        <!-- Primary Media Frame -->
-        <div class="media-frame-wrap" id="primaryWrap">
-          <div class="frame-role-badge hidden" id="primaryRoleBadge">YOU</div>
-          <img id="freezeImg" alt="Freeze Frame" />
-          <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
-          <svg id="liveSvg" class="overlay-svg hidden" preserveAspectRatio="xMidYMid meet"></svg>
-          <canvas id="drawCanvas" class="draw-canvas passthrough"></canvas>
-        </div>
-
-        <!-- Secondary Compare Media Frame -->
-        <div class="media-frame-wrap hidden" id="compareWrap">
-          <div class="compare-header-pill">
-            <span>🏆 Comp:</span>
-            <select id="compareSelect" class="mini-select"></select>
+        <!-- Analyze / Compare viewer -->
+        <div class="viewer" id="viewer">
+          <div class="viewer-toolbar" id="viewerToolbar">
+            <div class="segmented small" id="segMedia">
+              <button data-value="freeze" class="active" title="Freeze frames"><svg class="icon"><use href="#i-image" /></svg>Frames</button>
+              <button data-value="video" title="Slow-motion video"><svg class="icon"><use href="#i-video" /></svg>Video</button>
+            </div>
+            <span class="divider"></span>
+            <button class="icon-btn active" id="btnToggleMarkup" title="AI overlays (O)"><svg class="icon"><use href="#i-layers" /></svg></button>
+            <span class="divider"></span>
+            <div class="tool-group" id="drawTools">
+              <button class="icon-btn active" data-tool="none" title="Select"><svg class="icon"><use href="#i-cursor" /></svg></button>
+              <button class="icon-btn" data-tool="line" title="Line"><svg class="icon"><use href="#i-line" /></svg></button>
+              <button class="icon-btn" data-tool="arrow" title="Arrow"><svg class="icon"><use href="#i-arrow" /></svg></button>
+              <button class="icon-btn" data-tool="circle" title="Circle"><svg class="icon"><use href="#i-circle" /></svg></button>
+              <button class="icon-btn" data-tool="angle" title="Angle — click three points"><svg class="icon"><use href="#i-angle" /></svg></button>
+              <span class="swatches">
+                <button class="swatch active" data-color="#f2f2f2" style="--c:#f2f2f2" title="White"></button>
+                <button class="swatch" data-color="#338ced" style="--c:#338ced" title="Blue"></button>
+                <button class="swatch" data-color="#fbb315" style="--c:#fbb315" title="Yellow"></button>
+                <button class="swatch" data-color="#dc3c3d" style="--c:#dc3c3d" title="Red"></button>
+              </span>
+              <button class="icon-btn" id="btnUndoDraw" title="Undo drawing"><svg class="icon"><use href="#i-undo" /></svg></button>
+              <button class="icon-btn" id="btnClearDraw" title="Clear drawings"><svg class="icon"><use href="#i-trash" /></svg></button>
+            </div>
+            <span class="divider"></span>
+            <button class="icon-btn" id="btnExportFrame" title="Save marked frame as PNG"><svg class="icon"><use href="#i-download" /></svg></button>
           </div>
-          <img id="compareImg" alt="Comparison Freeze Frame" />
+
+          <div class="canvas-viewport" id="canvasViewport">
+            <figure class="media-frame" id="primaryWrap">
+              <figcaption class="frame-chip hidden" id="primaryChip"></figcaption>
+              <img id="freezeImg" alt="" />
+              <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
+              <svg id="liveSvg" class="overlay-svg hidden" preserveAspectRatio="xMidYMid meet"></svg>
+              <canvas id="drawCanvas" class="draw-canvas passthrough"></canvas>
+            </figure>
+            <figure class="media-frame hidden" id="compareWrap">
+              <figcaption class="frame-chip" id="compareChip"></figcaption>
+              <img id="compareImg" alt="" />
+            </figure>
+          </div>
+
+          <div class="video-controls hidden" id="videoControls">
+            <button class="icon-btn" id="btnStepBack" title="Previous frame (←)"><svg class="icon"><use href="#i-step-back" /></svg></button>
+            <button class="icon-btn play" id="btnPlayPause" title="Play / pause (Space)"><svg class="icon"><use href="#i-play" /></svg></button>
+            <button class="icon-btn" id="btnStepFwd" title="Next frame (→)"><svg class="icon"><use href="#i-step-fwd" /></svg></button>
+            <input type="range" id="videoSlider" min="0" max="1000" value="0" />
+            <span class="time-readout" id="timeReadout">0.00s</span>
+            <select id="speedSelect" class="select small" title="Playback speed">
+              <option value="0.12">0.12×</option>
+              <option value="0.25" selected>0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="1.0">1×</option>
+            </select>
+          </div>
         </div>
+
+        <!-- Session report -->
+        <div class="report-view hidden" id="reportView"></div>
+
+        <div class="empty-state hidden" id="emptyState"></div>
       </div>
 
-      <div class="p-strip-container">
-        <div class="video-scrubber-bar hidden" id="videoScrubberBar">
-          <input type="range" id="videoSlider" min="0" max="1000" value="0" />
-          <div class="time-readout" id="timeReadout">0.00s • F0</div>
-        </div>
-        <div class="p-strip" id="pStrip"></div>
+      <div class="bottom" id="bottomBar">
+        <div class="pstrip" id="pStrip"></div>
+        <div class="filmstrip" id="filmstrip"></div>
       </div>
     </section>
 
-    <!-- Right Panel: Overall Grade, Reference Pinning, Coaching Drills & Angle Gauges -->
-    <aside class="inspector" id="inspectorPanel"></aside>
+    <aside class="panel right" id="rightPanel"></aside>
   </main>
 
-  <div id="loadingBanner" class="loading-banner hidden">Analyzing slow-motion swing on Apple Neural Engine...</div>
+  <div class="drop-overlay hidden" id="dropOverlay">
+    <div class="drop-card">
+      <svg class="icon xl"><use href="#i-import" /></svg>
+      <div class="drop-title">Drop swing videos</div>
+      <div class="drop-sub">Two or more clips become a practice session with its own report.</div>
+    </div>
+  </div>
+  <div class="toast hidden" id="toast"></div>
+  <div class="tooltip hidden" id="tooltip" role="tooltip"></div>
+  <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mov,.mp4,.m4v" multiple class="hidden" />
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

@@ -55,9 +55,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" << 'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.0</string>
+  <string>1.0.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>100</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

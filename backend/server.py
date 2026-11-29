@@ -8,10 +8,12 @@ automatic SHA-256 deduplication, Tour corridor grading, and "My Best Swing" refe
 from __future__ import annotations
 
 import email.parser
+import email.policy
 import hashlib
 import json
 import mimetypes
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -24,7 +26,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 
 from analyzer import analyze_swing
-from telestrator import render_annotated_freeze_frames
+from norms import SCORING_VERSION
+from session_report import _screen_shots, build_session_report
+from telestrator import RENDER_VERSION, render_annotated_freeze_frames
 
 # Ensure Homebrew tools (ffmpeg, ffprobe) are on PATH when launched from macOS Dock / Finder (.app)
 for _extra_bin in ("/opt/homebrew/bin", "/usr/local/bin"):
@@ -41,12 +45,13 @@ SWINGS_DIR = os.path.join(DATA_DIR, "swings")
 DB_JSON_PATH = os.path.join(DATA_DIR, "library.json")
 TOUR_COMPS_DIR = os.path.join(DATA_DIR, "tour_comps")
 TOUR_COMPS_JSON_PATH = os.path.join(DATA_DIR, "tour_comps.json")
+SESSIONS_JSON_PATH = os.path.join(DATA_DIR, "sessions.json")
 SAMPLE_VIDEOS_DIR = os.environ.get("GROOVED_SAMPLES_DIR", os.path.join(PROJECT_ROOT, "sample_videos"))
 FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
 
 os.makedirs(SWINGS_DIR, exist_ok=True)
 os.makedirs(TOUR_COMPS_DIR, exist_ok=True)
-_DB_LOCK = threading.Lock()
+_DB_LOCK = threading.RLock()
 
 
 def _load_json_file(path: str, default: Dict[str, Any]) -> Dict[str, Any]:
@@ -80,6 +85,19 @@ def _load_tour_comps() -> Dict[str, Any]:
 
 def _save_tour_comps(data: Dict[str, Any]) -> None:
     _save_json_file(TOUR_COMPS_JSON_PATH, data)
+
+
+def _load_sessions() -> Dict[str, Any]:
+    return _load_json_file(SESSIONS_JSON_PATH, {"sessions": []})
+
+
+def _save_sessions(data: Dict[str, Any]) -> None:
+    _save_json_file(SESSIONS_JSON_PATH, data)
+
+
+def _frame_url(media_prefix: str, item_id: str, fname: str) -> str:
+    # Cache-buster so re-rendered telestrator frames are never served stale by WebKit
+    return f"{media_prefix}/{item_id}/frames/{fname}?v={int(time.time())}"
 
 
 def _sha256_file(path: str) -> str:
@@ -130,11 +148,12 @@ def _run_vision_and_render(
     ref_record = reference_lookup(vision_data["cameraView"]) if reference_lookup else None
     analysis = analyze_swing(vision_data, reference_analysis=ref_record)
     frame_files = render_annotated_freeze_frames(stored_video_path, vision_data, analysis, frames_dir)
+    analysis["renderVersion"] = RENDER_VERSION
 
     for p_code, f_dict in frame_files.items():
         if p_code in analysis["positions"]:
-            analysis["positions"][p_code]["rawUrl"] = f"{media_prefix}/{item_id}/frames/{f_dict['raw']}"
-            analysis["positions"][p_code]["annotatedUrl"] = f"{media_prefix}/{item_id}/frames/{f_dict['annotated']}"
+            analysis["positions"][p_code]["rawUrl"] = _frame_url(media_prefix, item_id, f_dict["raw"])
+            analysis["positions"][p_code]["annotatedUrl"] = _frame_url(media_prefix, item_id, f_dict["annotated"])
 
     live_track = [
         {
@@ -161,6 +180,8 @@ def process_video_into_library(
     handedness: str = "RH",
     forced_view: str = "AUTO",
     custom_title: Optional[str] = None,
+    session_id: Optional[str] = None,
+    shot_number: Optional[int] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """
     Runs Apple Silicon Vision + Shaft tracker, P1..P9 biomechanical grading, and 2x telestrator rendering.
@@ -196,7 +217,12 @@ def process_video_into_library(
     with _DB_LOCK:
         db = _load_db()
         view_count = sum(1 for s in db["swings"] if s["cameraView"] == analysis["cameraView"]) + 1
-        title = custom_title or f"{analysis['cameraView']} Swing #{view_count}"
+        if custom_title:
+            title = custom_title
+        elif shot_number is not None:
+            title = f"Shot {shot_number}"
+        else:
+            title = f"{analysis['cameraView']} Swing #{view_count}"
 
         record: Dict[str, Any] = {
             "id": swing_id,
@@ -204,6 +230,8 @@ def process_video_into_library(
             "originalFilename": original_filename,
             "sha256": file_hash,
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "sessionId": session_id,
+            "shotNumber": shot_number,
             "videoUrl": f"/media/{swing_id}/{stored_video_name}",
             "trackUrl": f"/media/{swing_id}/track.json",
             "thumbnailUrl": analysis["positions"]["P7"].get("annotatedUrl")
@@ -312,10 +340,11 @@ def reanalyze_existing_swing(
     analysis = analyze_swing(vision_data, reference_analysis=ref_rec)
     frames_dir = os.path.join(swing_dir, "frames")
     frame_files = render_annotated_freeze_frames(video_file, vision_data, analysis, frames_dir)
+    analysis["renderVersion"] = RENDER_VERSION
     for p_code, f_dict in frame_files.items():
         if p_code in analysis["positions"]:
-            analysis["positions"][p_code]["rawUrl"] = f"/media/{swing_id}/frames/{f_dict['raw']}"
-            analysis["positions"][p_code]["annotatedUrl"] = f"/media/{swing_id}/frames/{f_dict['annotated']}"
+            analysis["positions"][p_code]["rawUrl"] = _frame_url("/media", swing_id, f_dict["raw"])
+            analysis["positions"][p_code]["annotatedUrl"] = _frame_url("/media", swing_id, f_dict["annotated"])
 
     with _DB_LOCK:
         db = _load_db()
@@ -399,24 +428,308 @@ def compute_collection_summary(db: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------------------
+# Practice sessions: batch upload -> background analysis queue -> session report
+# --------------------------------------------------------------------------------------
+
+_JOB_QUEUE: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+_WORKERS_STARTED = False
+SESSION_WORKERS = int(os.environ.get("GROOVED_SESSION_WORKERS", "2"))
+
+
+def _find_session(sess_db: Dict[str, Any], session_id: str) -> Optional[Dict[str, Any]]:
+    return next((s for s in sess_db["sessions"] if s["id"] == session_id), None)
+
+
+def _refresh_session_status(sess: Dict[str, Any]) -> None:
+    done = sess.get("processed", 0)
+    if not sess.get("finalized"):
+        sess["status"] = "uploading"
+    elif done >= sess.get("uploaded", 0):
+        sess["status"] = "complete"
+    else:
+        sess["status"] = "processing"
+
+
+def create_session(name: Optional[str], handedness: str, view: str, expected: int) -> Dict[str, Any]:
+    now = time.localtime()
+    sess = {
+        "id": f"ses_{uuid.uuid4().hex[:8]}",
+        "name": (name or "").strip() or time.strftime("Session · %b %-d, %-I:%M %p", now),
+        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "handedness": handedness,
+        "view": view,
+        "status": "uploading",
+        "finalized": False,
+        "expected": max(0, int(expected or 0)),
+        "uploaded": 0,
+        "processed": 0,
+        "failed": [],
+        "shots": [],
+    }
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+        sess_db["sessions"].insert(0, sess)
+        _save_sessions(sess_db)
+    return sess
+
+
+def _process_session_job(job: Dict[str, Any]) -> None:
+    sid, shot, fname, tmp_path = job["sessionId"], job["shot"], job["filename"], job["path"]
+    try:
+        rec, is_dup = process_video_into_library(
+            tmp_path,
+            fname,
+            handedness=job["handedness"],
+            forced_view=job["view"],
+            session_id=sid,
+            shot_number=shot,
+        )
+        with _DB_LOCK:
+            sess_db = _load_sessions()
+            sess = _find_session(sess_db, sid)
+            if sess is not None:
+                sess["pending"] = [p for p in sess.get("pending", []) if p.get("path") != tmp_path]
+                if not any(x["swingId"] == rec["id"] for x in sess["shots"]):
+                    sess["shots"].append({"shot": shot, "swingId": rec["id"], "file": fname, "duplicate": is_dup})
+                    sess["shots"].sort(key=lambda x: x["shot"])
+                sess["processed"] = sess.get("processed", 0) + 1
+                _refresh_session_status(sess)
+                _save_sessions(sess_db)
+    except Exception as exc:  # keep the queue alive; surface the failure on the session
+        with _DB_LOCK:
+            sess_db = _load_sessions()
+            sess = _find_session(sess_db, sid)
+            if sess is not None:
+                sess["pending"] = [p for p in sess.get("pending", []) if p.get("path") != tmp_path]
+                sess["failed"].append({"shot": shot, "file": fname, "error": str(exc)[:400]})
+                sess["processed"] = sess.get("processed", 0) + 1
+                _refresh_session_status(sess)
+                _save_sessions(sess_db)
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def _session_worker() -> None:
+    while True:
+        job = _JOB_QUEUE.get()
+        try:
+            _process_session_job(job)
+        finally:
+            _JOB_QUEUE.task_done()
+
+
+def start_session_workers() -> None:
+    global _WORKERS_STARTED
+    if _WORKERS_STARTED:
+        return
+    _WORKERS_STARTED = True
+    for i in range(max(1, SESSION_WORKERS)):
+        threading.Thread(target=_session_worker, name=f"grooved-session-{i}", daemon=True).start()
+
+
+def resume_interrupted_sessions() -> None:
+    """Re-queues uploads that were waiting for analysis when the app last quit."""
+    jobs = []
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+        for sess in sess_db["sessions"]:
+            if sess.get("status") == "complete":
+                continue
+            sess["finalized"] = True  # an unfinished upload from a previous launch is closed with what arrived
+            for p in sess.get("pending", []):
+                if os.path.exists(p.get("path", "")):
+                    jobs.append({
+                        "sessionId": sess["id"],
+                        "shot": p["shot"],
+                        "filename": p["file"],
+                        "path": p["path"],
+                        "handedness": sess.get("handedness", "RH"),
+                        "view": sess.get("view", "AUTO"),
+                    })
+                else:
+                    sess["failed"].append({"shot": p["shot"], "file": p["file"], "error": "Upload was interrupted"})
+                    sess["processed"] = sess.get("processed", 0) + 1
+            sess["pending"] = [p for p in sess.get("pending", []) if os.path.exists(p.get("path", ""))]
+            _refresh_session_status(sess)
+        _save_sessions(sess_db)
+    for job in jobs:
+        _JOB_QUEUE.put(job)
+
+
+def enqueue_session_file(session_id: str, shot: int, fname: str, payload: bytes) -> Dict[str, Any]:
+    tmp_dir = os.path.join(DATA_DIR, "tmp_uploads")
+    os.makedirs(tmp_dir, exist_ok=True)
+    tmp_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}_{os.path.basename(fname)}")
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+        sess = _find_session(sess_db, session_id)
+        if sess is None:
+            raise FileNotFoundError("Session not found")
+        with open(tmp_path, "wb") as tf:
+            tf.write(payload)
+        sess["uploaded"] = sess.get("uploaded", 0) + 1
+        sess.setdefault("pending", []).append({"shot": shot, "file": os.path.basename(fname), "path": tmp_path})
+        _refresh_session_status(sess)
+        _save_sessions(sess_db)
+        job = {
+            "sessionId": session_id,
+            "shot": shot,
+            "filename": os.path.basename(fname),
+            "path": tmp_path,
+            "handedness": sess.get("handedness", "RH"),
+            "view": sess.get("view", "AUTO"),
+        }
+    _JOB_QUEUE.put(job)
+    return sess
+
+
+def _session_shots(sess: Dict[str, Any], swings_by_id: Dict[str, Dict[str, Any]]) -> List[Tuple[int, Dict[str, Any]]]:
+    return [(x["shot"], swings_by_id[x["swingId"]]) for x in sess.get("shots", []) if x["swingId"] in swings_by_id]
+
+
+def _session_summaries(db: Dict[str, Any]) -> List[Dict[str, Any]]:
+    swings_by_id = {s["id"]: s for s in db["swings"]}
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+    out = []
+    for sess in sess_db["sessions"]:
+        shots = _session_shots(sess, swings_by_id)
+        screened = _screen_shots(shots) if shots else {}
+        scores = [r["overallScore"] for _, r in shots if not screened[r["id"]]["excluded"]]
+        avg = round(sum(scores) / len(scores), 1) if scores else None
+        out.append({
+            **{k: sess.get(k) for k in ("id", "name", "createdAt", "status", "expected", "uploaded", "processed", "handedness", "view")},
+            "failedCount": len(sess.get("failed", [])),
+            "failed": sess.get("failed", []),
+            "shotCount": len(shots),
+            "swingIds": [r["id"] for _, r in sorted(shots, key=lambda t: t[0])],
+            "score": avg,
+            "views": sorted({r["cameraView"] for _, r in shots}),
+            "coverThumbnailUrl": max(shots, key=lambda t: t[1]["overallScore"])[1].get("thumbnailUrl") if shots else None,
+        })
+    return out
+
+
+def get_session_report(session_id: str) -> Optional[Dict[str, Any]]:
+    with _DB_LOCK:
+        db = _load_db()
+        sess = _find_session(_load_sessions(), session_id)
+    if sess is None:
+        return None
+    swings_by_id = {s["id"]: s for s in db["swings"]}
+    report = build_session_report(sess, _session_shots(sess, swings_by_id))
+    report["status"] = sess.get("status")
+    report["failed"] = sess.get("failed", [])
+    return report
+
+
+def delete_session(session_id: str) -> None:
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+        sess_db["sessions"] = [s for s in sess_db["sessions"] if s["id"] != session_id]
+        _save_sessions(sess_db)
+        db = _load_db()
+        doomed = [s["id"] for s in db["swings"] if s.get("sessionId") == session_id]
+        db["swings"] = [s for s in db["swings"] if s["id"] not in doomed]
+        for v in ("DTL", "FO"):
+            if db.get("referenceByView", {}).get(v) in doomed:
+                db["referenceByView"][v] = None
+        _save_db(db)
+    for sid in doomed:
+        shutil.rmtree(os.path.join(SWINGS_DIR, sid), ignore_errors=True)
+
+
+def _unlink_swing_from_sessions(swing_id: str) -> None:
+    with _DB_LOCK:
+        sess_db = _load_sessions()
+        for sess in sess_db["sessions"]:
+            sess["shots"] = [x for x in sess.get("shots", []) if x["swingId"] != swing_id]
+        _save_sessions(sess_db)
+
+
+def _library_payload(db: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    if db is None:
+        with _DB_LOCK:
+            db = _load_db()
+    return {
+        "swings": db["swings"],
+        "referenceByView": db.get("referenceByView", {"DTL": None, "FO": None}),
+        "summary": compute_collection_summary(db),
+        "sessions": _session_summaries(db),
+        "scoringVersion": SCORING_VERSION,
+        "maintenance": dict(_MAINTENANCE),
+    }
+
+
+_MAINTENANCE: Dict[str, Any] = {"running": False, "done": 0, "total": 0}
+
+
+def _needs_rescore(rec: Dict[str, Any]) -> bool:
+    return (
+        rec.get("scoringVersion") != SCORING_VERSION
+        or rec.get("renderVersion") != RENDER_VERSION
+        or any("plausible" not in m for m in rec.get("metrics", []))
+    )
+
+
+def migrate_scoring_if_needed() -> None:
+    """Re-scores (and re-renders) swings and Tour comps analyzed with an older scoring model."""
+    with _DB_LOCK:
+        stale = [s["id"] for s in _load_db()["swings"] if _needs_rescore(s)]
+        stale_comps = [c["id"] for c in _load_tour_comps()["comps"] if _needs_rescore(c)]
+    if not stale and not stale_comps:
+        return
+    _MAINTENANCE.update({"running": True, "done": 0, "total": len(stale) + len(stale_comps)})
+    print(f"[Grooved] Re-scoring {len(stale)} swings and {len(stale_comps)} Tour comps with scoring model v{SCORING_VERSION}...", flush=True)
+    for sid in stale:
+        try:
+            reanalyze_existing_swing(sid)
+        except Exception as e:
+            print(f"  ! Could not re-score swing {sid}: {e}", flush=True)
+        _MAINTENANCE["done"] += 1
+    for cid in stale_comps:
+        try:
+            comp_dir = os.path.join(TOUR_COMPS_DIR, cid)
+            with open(os.path.join(comp_dir, "vision.json"), "r", encoding="utf-8") as f:
+                vision_data = json.load(f)
+            video_file = next(os.path.join(comp_dir, f) for f in os.listdir(comp_dir) if f.startswith("video."))
+            analysis = analyze_swing(vision_data)
+            frame_files = render_annotated_freeze_frames(video_file, vision_data, analysis, os.path.join(comp_dir, "frames"))
+            analysis["renderVersion"] = RENDER_VERSION
+            for p_code, f_dict in frame_files.items():
+                if p_code in analysis["positions"]:
+                    analysis["positions"][p_code]["rawUrl"] = _frame_url("/tour-media", cid, f_dict["raw"])
+                    analysis["positions"][p_code]["annotatedUrl"] = _frame_url("/tour-media", cid, f_dict["annotated"])
+            with _DB_LOCK:
+                tc_db = _load_tour_comps()
+                for i, c in enumerate(tc_db["comps"]):
+                    if c["id"] == cid:
+                        tc_db["comps"][i] = {**c, **analysis, "thumbnailUrl": analysis["positions"]["P7"].get("annotatedUrl")}
+                _save_tour_comps(tc_db)
+        except Exception as e:
+            print(f"  ! Could not re-score Tour comp {cid}: {e}", flush=True)
+        _MAINTENANCE["done"] += 1
+    _MAINTENANCE["running"] = False
+    print("[Grooved] Re-scoring complete.", flush=True)
+
+
 def _parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], List[Tuple[str, bytes]]]:
-    """Parses multipart/form-data request payload using Python's standard email.parser."""
+    """Parses a multipart/form-data payload with the standard library email parser (modern policy)."""
     header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
-    msg = email.parser.BytesParser().parsebytes(header_bytes + body)
+    msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header_bytes + body)
     fields: Dict[str, str] = {}
     files: List[Tuple[str, bytes]] = []
     if msg.is_multipart():
         for part in msg.iter_parts():
-            disp = part.get("Content-Disposition", "")
-            if not disp:
-                continue
-            name_m = re.search(r'name="([^"]+)"', disp)
-            fn_m = re.search(r'filename="([^"]*)"', disp)
+            name = part.get_param("name", header="content-disposition")
+            fname = part.get_filename()
             payload = part.get_payload(decode=True) or b""
-            if fn_m and fn_m.group(1):
-                files.append((os.path.basename(fn_m.group(1)), payload))
-            elif name_m:
-                fields[name_m.group(1)] = payload.decode("utf-8", errors="replace")
+            if fname:
+                files.append((os.path.basename(fname), payload))
+            elif name:
+                fields[str(name)] = payload.decode("utf-8", errors="replace")
     return fields, files
 
 
@@ -492,20 +805,26 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/swings":
-            with _DB_LOCK:
-                db = _load_db()
-            summary = compute_collection_summary(db)
-            self._send_json({
-                "swings": db["swings"],
-                "referenceByView": db.get("referenceByView", {"DTL": None, "FO": None}),
-                "summary": summary,
-            })
+            self._send_json(_library_payload())
             return
 
         if path == "/api/tour-comps":
             with _DB_LOCK:
                 tc_db = _load_tour_comps()
             self._send_json({"comps": tc_db.get("comps", [])})
+            return
+
+        if path == "/api/sessions":
+            self._send_json({"sessions": _library_payload()["sessions"]})
+            return
+
+        m_rep = re.match(r"^/api/sessions/([a-zA-Z0-9_-]+)/report$", path)
+        if m_rep:
+            report = get_session_report(m_rep.group(1))
+            if report is None:
+                self._send_json({"error": "Session not found"}, status=404)
+            else:
+                self._send_json(report)
             return
 
         if path.startswith("/media/"):
@@ -569,15 +888,57 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
                         if os.path.exists(tmp_path):
                             os.remove(tmp_path)
 
+                self._send_json({"added": added, "duplicates": duplicates, **_library_payload()})
+                return
+
+            if path == "/api/sessions":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                sess = create_session(
+                    payload.get("name"),
+                    str(payload.get("handedness", "RH")).upper(),
+                    str(payload.get("view", "AUTO")).upper(),
+                    int(payload.get("expected", 0) or 0),
+                )
+                self._send_json({"session": sess, **_library_payload()})
+                return
+
+            m_files = re.match(r"^/api/sessions/([a-zA-Z0-9_-]+)/files$", path)
+            if m_files:
+                fields, files = _parse_multipart(self.headers.get("Content-Type", ""), body)
+                if not files:
+                    self._send_json({"error": "No video file in upload"}, status=400)
+                    return
+                shot = int(fields.get("shot", "0") or 0)
+                sess = None
+                for i, (fname, payload) in enumerate(files):
+                    sess = enqueue_session_file(m_files.group(1), shot + i, fname, payload)
+                self._send_json({"session": sess})
+                return
+
+            m_fin = re.match(r"^/api/sessions/([a-zA-Z0-9_-]+)/finalize$", path)
+            if m_fin:
                 with _DB_LOCK:
-                    db = _load_db()
-                self._send_json({
-                    "added": added,
-                    "duplicates": duplicates,
-                    "swings": db["swings"],
-                    "referenceByView": db["referenceByView"],
-                    "summary": compute_collection_summary(db),
-                })
+                    sess_db = _load_sessions()
+                    sess = _find_session(sess_db, m_fin.group(1))
+                    if sess is None:
+                        self._send_json({"error": "Session not found"}, status=404)
+                        return
+                    sess["finalized"] = True
+                    _refresh_session_status(sess)
+                    _save_sessions(sess_db)
+                self._send_json(_library_payload())
+                return
+
+            m_ren = re.match(r"^/api/sessions/([a-zA-Z0-9_-]+)/rename$", path)
+            if m_ren:
+                payload = json.loads(body.decode("utf-8") or "{}")
+                with _DB_LOCK:
+                    sess_db = _load_sessions()
+                    sess = _find_session(sess_db, m_ren.group(1))
+                    if sess is not None and str(payload.get("name", "")).strip():
+                        sess["name"] = str(payload["name"]).strip()[:80]
+                        _save_sessions(sess_db)
+                self._send_json(_library_payload())
                 return
 
             if path == "/api/swings/set-reference":
@@ -592,11 +953,7 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
                         db["referenceByView"][view] = swing_id
                     _save_db(db)
                 db = refresh_all_reference_comparisons()
-                self._send_json({
-                    "swings": db["swings"],
-                    "referenceByView": db["referenceByView"],
-                    "summary": compute_collection_summary(db),
-                })
+                self._send_json(_library_payload(db))
                 return
 
             m_re = re.match(r"^/api/swings/([a-zA-Z0-9_-]+)/reanalyze$", path)
@@ -609,14 +966,7 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
                     forced_view=payload.get("view"),
                     new_title=payload.get("title"),
                 )
-                with _DB_LOCK:
-                    db = _load_db()
-                self._send_json({
-                    "swing": updated,
-                    "swings": db["swings"],
-                    "referenceByView": db["referenceByView"],
-                    "summary": compute_collection_summary(db),
-                })
+                self._send_json({"swing": updated, **_library_payload()})
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
@@ -625,6 +975,12 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
+        m_sess = re.match(r"^/api/sessions/([a-zA-Z0-9_-]+)$", parsed.path)
+        if m_sess:
+            delete_session(m_sess.group(1))
+            db = refresh_all_reference_comparisons()
+            self._send_json(_library_payload(db))
+            return
         m = re.match(r"^/api/swings/([a-zA-Z0-9_-]+)$", parsed.path)
         if not m:
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -638,34 +994,69 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
                     db["referenceByView"][v] = None
             _save_db(db)
         shutil.rmtree(os.path.join(SWINGS_DIR, sid), ignore_errors=True)
+        _unlink_swing_from_sessions(sid)
         db = refresh_all_reference_comparisons()
-        self._send_json({
-            "swings": db["swings"],
-            "referenceByView": db["referenceByView"],
-            "summary": compute_collection_summary(db),
-        })
+        self._send_json(_library_payload(db))
 
 
 def ingest_sample_videos_if_empty() -> None:
     db = _load_db()
-    if db["swings"] or not os.path.isdir(SAMPLE_VIDEOS_DIR):
-        return
-    files = sorted(
-        f for f in os.listdir(SAMPLE_VIDEOS_DIR) if f.lower().endswith((".mp4", ".mov", ".m4v"))
-    )
-    if not files:
-        return
-    print(f"[Grooved] Auto-analyzing {len(files)} videos in sample_videos/...")
-    for fname in files:
-        fpath = os.path.join(SAMPLE_VIDEOS_DIR, fname)
-        try:
-            rec, is_dup = process_video_into_library(fpath, fname, handedness="RH", forced_view="AUTO")
-            if is_dup:
-                print(f"  - Skipped duplicate clip: {fname} (matches {rec['title']})")
-            else:
-                print(f"  + Analyzed {rec['title']} ({rec['cameraView']}): Grade {rec['overallGrade']} ({rec['overallScore']})")
-        except Exception as e:
-            print(f"  ! Error processing {fname}: {e}")
+    if not db["swings"] and os.path.isdir(SAMPLE_VIDEOS_DIR):
+        files = sorted(
+            f for f in os.listdir(SAMPLE_VIDEOS_DIR) if f.lower().endswith((".mp4", ".mov", ".m4v"))
+        )
+        if files:
+            print(f"[Grooved] Auto-analyzing {len(files)} videos in sample_videos/...")
+            for fname in files:
+                fpath = os.path.join(SAMPLE_VIDEOS_DIR, fname)
+                try:
+                    rec, is_dup = process_video_into_library(fpath, fname, handedness="RH", forced_view="AUTO")
+                    if is_dup:
+                        print(f"  - Skipped duplicate clip: {fname} (matches {rec['title']})")
+                    else:
+                        print(f"  + Analyzed {rec['title']} ({rec['cameraView']}): Grade {rec['overallGrade']} ({rec['overallScore']})")
+                except Exception as e:
+                    print(f"  ! Error processing {fname}: {e}")
+            db = _load_db()
+
+    # Ensure initial sample swings are grouped into a starter session if no sessions exist yet
+    if db["swings"] and not os.path.exists(SESSIONS_JSON_PATH):
+        sess = {
+            "id": "ses_sample01",
+            "name": "Range Session · Irons",
+            "createdAt": db["swings"][0].get("createdAt", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+            "handedness": "RH",
+            "view": "AUTO",
+            "status": "complete",
+            "finalized": True,
+            "expected": len(db["swings"]),
+            "uploaded": len(db["swings"]),
+            "processed": len(db["swings"]),
+            "failed": [],
+            "shots": [],
+        }
+        for idx, s in enumerate(db["swings"], start=1):
+            s["sessionId"] = sess["id"]
+            s["shotNumber"] = idx
+            sess["shots"].append({
+                "shot": idx,
+                "swingId": s["id"],
+                "file": s.get("originalFilename", f"shot_{idx}.mov"),
+                "duplicate": False,
+            })
+        _save_sessions({"sessions": [sess]})
+        _save_db(db)
+
+
+class FastThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def server_bind(self) -> None:
+        import socketserver
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 if __name__ == "__main__":
@@ -676,11 +1067,19 @@ if __name__ == "__main__":
     parser.add_argument("--ingest-only", action="store_true")
     args = parser.parse_args()
 
-    ingest_sample_videos_if_empty()
     if args.ingest_only:
+        ingest_sample_videos_if_empty()
+        migrate_scoring_if_needed()
         raise SystemExit(0)
 
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), SwingRequestHandler)
+    def _background_boot() -> None:
+        ingest_sample_videos_if_empty()
+        migrate_scoring_if_needed()
+
+    start_session_workers()
+    resume_interrupted_sessions()
+    server = FastThreadingHTTPServer(("127.0.0.1", args.port), SwingRequestHandler)
+    threading.Thread(target=_background_boot, name="grooved-boot", daemon=True).start()
     print(f"\n⛳ Grooved Golf Analyzer running locally at http://127.0.0.1:{args.port}\n", flush=True)
     try:
         server.serve_forever()

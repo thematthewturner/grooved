@@ -1,7 +1,11 @@
 """
-Broadcast-Grade Golf Telestrator Freeze-Frame Renderer (Pillow 2x Supersampled Anti-Aliased).
-Renders swing-plane corridors, tush lines, head boxes, dual backswing/downswing path arcs,
-protractor angle arcs, and frosted HUD telemetry badges onto exact P1..P9 freeze frames.
+Studio telestrator: renders P1..P9 freeze frames with swing-plane corridors, tush line, head box,
+stability posts, backswing/downswing path arcs and protractor angles (2x supersampled, anti-aliased).
+
+Style: thin, crisp lines with a soft shadow for legibility, a restrained palette that matches the
+studio UI, and small neutral labels. Line widths and text scale with the video resolution so the
+overlay reads the same on a 720p broadcast clip and a 4K slow-motion export. The frame itself stays
+clean — position names, grades and callouts are shown by the studio UI (and added as a caption on export).
 """
 
 from __future__ import annotations
@@ -9,19 +13,29 @@ from __future__ import annotations
 import math
 import os
 import subprocess
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
+
 from PIL import Image, ImageDraw, ImageFont
 
+RENDER_VERSION = 2
 
-# Broadcast Color Palette (RGBA)
-COL_CYAN = (56, 189, 248, 245)       # Backswing path & shoulder plane
-COL_AMBER = (251, 191, 36, 245)      # Shaft plane & caution
-COL_EMERALD = (16, 185, 129, 245)    # Tour corridor / good metric / downswing on-plane
-COL_CORAL = (244, 63, 94, 245)       # Fault / steep / early extension alert
-COL_ORANGE = (249, 115, 22, 245)     # Downswing clubhead arc
-COL_WHITE = (248, 250, 252, 245)
-COL_SLATE_BG = (15, 23, 42, 212)
-COL_PANEL_BORDER = (148, 163, 184, 110)
+# Studio palette (RGB) — matches the app accent; status colors match the UI
+C_BACK = (90, 167, 240)    # backswing path, shoulder plane, arc width
+C_DOWN = (240, 140, 80)    # downswing path, clubhead
+C_PLANE = (242, 209, 107)  # shaft plane, trail post, lag
+C_WHITE = (245, 245, 245)
+C_GOOD = (63, 191, 106)
+C_WARN = (242, 181, 68)
+C_BAD = (229, 83, 75)
+SHADOW = (0, 0, 0, 80)
+
+
+def _rgba(c: Tuple[int, int, int], a: int = 235) -> Tuple[int, int, int, int]:
+    return (c[0], c[1], c[2], a)
+
+
+def _status_rgb(status: str) -> Tuple[int, int, int]:
+    return C_GOOD if status == "tour" else (C_WARN if status == "solid" else C_BAD)
 
 
 def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -46,14 +60,6 @@ def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageF
             except Exception:
                 continue
     return ImageFont.load_default()
-
-
-def _status_rgba(status: str, alpha: int = 245) -> Tuple[int, int, int, int]:
-    if status == "tour":
-        return (16, 185, 129, alpha)
-    if status == "solid":
-        return (251, 191, 36, alpha)
-    return (244, 63, 94, alpha)
 
 
 def _catmull_rom_chain(pts: List[Tuple[float, float]], subdivisions: int = 6) -> List[Tuple[float, float]]:
@@ -108,92 +114,79 @@ def _draw_dashed_line(
         pos += dash_len + gap_len
 
 
-def _draw_glow_polyline(
-    draw: ImageDraw.ImageDraw,
-    pts: List[Tuple[float, float]],
-    color: Tuple[int, int, int, int],
-    width: int = 6,
-    arrows: bool = True,
-) -> None:
+# ---------------------------------------------------------------- drawing primitives
+
+def _line(draw: ImageDraw.ImageDraw, pts: List[Tuple[float, float]], color, width: float, shadow: bool = True) -> None:
+    if len(pts) < 2:
+        return
+    if shadow:
+        draw.line(pts, fill=SHADOW, width=max(1, int(round(width * 2.2))), joint="curve")
+    draw.line(pts, fill=color, width=max(1, int(round(width))), joint="curve")
+
+
+def _dashed(draw, p1, p2, color, width: float, dash: float, gap: float, shadow: bool = True) -> None:
+    if shadow:
+        _draw_dashed_line(draw, p1, p2, SHADOW, width=max(1, int(round(width * 2.2))), dash_len=dash, gap_len=gap)
+    _draw_dashed_line(draw, p1, p2, color, width=max(1, int(round(width))), dash_len=dash, gap_len=gap)
+
+
+def _path(draw, pts: List[Tuple[float, float]], color, width: float, u: float, arrow: bool, shadow: bool = True) -> None:
     if len(pts) < 2:
         return
     smooth = _catmull_rom_chain(pts, subdivisions=5)
-    glow = (color[0], color[1], color[2], 68)
-    draw.line(smooth, fill=glow, width=width * 3, joint="curve")
-    draw.line(smooth, fill=color, width=width, joint="curve")
-
-    if arrows and len(smooth) >= 10:
-        mid_idx = int(len(smooth) * 0.62)
-        p_prev = smooth[max(0, mid_idx - 2)]
-        p_curr = smooth[mid_idx]
-        ang = math.atan2(p_curr[1] - p_prev[1], p_curr[0] - p_prev[0])
-        wing = width * 2.8
-        left_pt = (
-            p_curr[0] - wing * math.cos(ang - 0.55),
-            p_curr[1] - wing * math.sin(ang - 0.55),
-        )
-        right_pt = (
-            p_curr[0] - wing * math.cos(ang + 0.55),
-            p_curr[1] - wing * math.sin(ang + 0.55),
-        )
-        draw.polygon([p_curr, left_pt, right_pt], fill=color)
+    _line(draw, smooth, color, width, shadow=shadow)
+    if arrow and len(smooth) >= 10:
+        i = int(len(smooth) * 0.62)
+        p_prev, p_cur = smooth[max(0, i - 2)], smooth[i]
+        ang = math.atan2(p_cur[1] - p_prev[1], p_cur[0] - p_prev[0])
+        wing = 5.5 * u
+        left = (p_cur[0] - wing * math.cos(ang - 0.5), p_cur[1] - wing * math.sin(ang - 0.5))
+        right = (p_cur[0] - wing * math.cos(ang + 0.5), p_cur[1] - wing * math.sin(ang + 0.5))
+        draw.polygon([p_cur, left, right], fill=color)
 
 
-def _draw_angle_arc(
-    draw: ImageDraw.ImageDraw,
-    vertex: Tuple[float, float],
-    ray_a: Tuple[float, float],
-    ray_b: Tuple[float, float],
-    radius: float,
-    color: Tuple[int, int, int, int],
-    label: str,
-    font: ImageFont.ImageFont,
-) -> None:
+def _dot(draw, pt, r: float, fill, ring=(14, 14, 14, 200), ring_w: float = 1.0) -> None:
+    draw.ellipse([pt[0] - r - ring_w, pt[1] - r - ring_w, pt[0] + r + ring_w, pt[1] + r + ring_w], fill=ring)
+    draw.ellipse([pt[0] - r, pt[1] - r, pt[0] + r, pt[1] + r], fill=fill)
+
+
+def _label(draw, pos, text: str, font, accent: Tuple[int, int, int], center: bool = False, right: bool = False) -> None:
+    """Small neutral pill: translucent dark background, colored key dot, white text."""
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    h = th * 1.9
+    pad = h * 0.42
+    dot_r = h * 0.16
+    w = pad + dot_r * 2 + pad * 0.7 + tw + pad
+    x0 = pos[0] - w * 0.5 if center else (pos[0] - w if right else pos[0])
+    y0 = pos[1] - h * 0.5 if center else pos[1]
+    draw.rounded_rectangle([x0, y0, x0 + w, y0 + h], radius=h * 0.5, fill=(12, 12, 12, 175))
+    cy = y0 + h * 0.5
+    draw.ellipse([x0 + pad, cy - dot_r, x0 + pad + 2 * dot_r, cy + dot_r], fill=_rgba(accent, 255))
+    draw.text((x0 + pad + 2 * dot_r + pad * 0.7, cy - th * 0.5 - bbox[1]), text, font=font, fill=(245, 245, 245, 245))
+
+
+def _angle(draw, vertex, ray_a, ray_b, radius: float, color: Tuple[int, int, int], label: str, font, u: float) -> None:
     ang_a = math.degrees(math.atan2(ray_a[1] - vertex[1], ray_a[0] - vertex[0]))
     ang_b = math.degrees(math.atan2(ray_b[1] - vertex[1], ray_b[0] - vertex[0]))
-
     diff = (ang_b - ang_a + 180.0) % 360.0 - 180.0
-    if diff >= 0:
-        start_deg, end_deg = ang_a, ang_a + diff
-    else:
-        start_deg, end_deg = ang_a + diff, ang_a
-
-    bbox = [
-        vertex[0] - radius,
-        vertex[1] - radius,
-        vertex[0] + radius,
-        vertex[1] + radius,
-    ]
-    # Wedge fill
-    draw.pieslice(bbox, start=start_deg, end=end_deg, fill=(color[0], color[1], color[2], 46))
-    draw.arc(bbox, start=start_deg, end=end_deg, fill=color, width=5)
-
-    mid_rad = math.radians(0.5 * (start_deg + end_deg))
-    lx = vertex[0] + (radius + 36.0) * math.cos(mid_rad)
-    ly = vertex[1] + (radius + 36.0) * math.sin(mid_rad)
-    _draw_pill(draw, (lx, ly), label, font, accent=color, center=True)
+    start, end = (ang_a, ang_a + diff) if diff >= 0 else (ang_a + diff, ang_a)
+    box = [vertex[0] - radius, vertex[1] - radius, vertex[0] + radius, vertex[1] + radius]
+    draw.pieslice(box, start=start, end=end, fill=_rgba(color, 40))
+    draw.arc(box, start=start, end=end, fill=_rgba(color, 240), width=max(1, int(round(2.6 * u))))
+    mid = math.radians(0.5 * (start + end))
+    off = radius + 34.0 * u
+    _label(draw, (vertex[0] + off * math.cos(mid), vertex[1] + off * math.sin(mid)), label, font, color, center=True)
 
 
-def _draw_pill(
-    draw: ImageDraw.ImageDraw,
-    pos: Tuple[float, float],
-    text: str,
-    font: ImageFont.ImageFont,
-    accent: Tuple[int, int, int, int] = COL_CYAN,
-    center: bool = False,
-) -> None:
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    pad_x, pad_y = 18, 10
-    w = tw + pad_x * 2
-    h = th + pad_y * 2
-    x0 = pos[0] - w * 0.5 if center else pos[0]
-    y0 = pos[1] - h * 0.5 if center else pos[1]
-    rect = [x0, y0, x0 + w, y0 + h]
-    draw.rounded_rectangle(rect, radius=h * 0.45, fill=COL_SLATE_BG, outline=accent, width=3)
-    draw.text((x0 + pad_x, y0 + pad_y - bbox[1]), text, font=font, fill=COL_WHITE)
+def _head_box(draw, ref_box: List[float], S: int, u: float) -> None:
+    hb = [v * S for v in ref_box]
+    rect = [hb[0], hb[1], hb[0] + hb[2], hb[1] + hb[3]]
+    draw.rounded_rectangle(rect, radius=8 * u, outline=(0, 0, 0, 70), width=max(1, int(round(4.5 * u))))
+    draw.rounded_rectangle(rect, radius=8 * u, outline=(245, 245, 245, 170), width=max(1, int(round(2.0 * u))))
 
+
+# ---------------------------------------------------------------- frame extraction
 
 def extract_raw_frames_ffmpeg(
     video_path: str,
@@ -205,7 +198,6 @@ def extract_raw_frames_ffmpeg(
     Returns mapping {p_code: raw_image_path}.
     """
     os.makedirs(out_dir, exist_ok=True)
-    # Build select filter for exact frame numbers
     unique_indices = sorted(set(frame_indices.values()))
     select_expr = "+".join(f"eq(n\\,{idx})" for idx in unique_indices)
     tmp_pattern = os.path.join(out_dir, "_extract_%03d.jpg")
@@ -249,6 +241,8 @@ def extract_raw_frames_ffmpeg(
     return raw_paths
 
 
+# ---------------------------------------------------------------- telestrator
+
 def render_annotated_freeze_frames(
     video_path: str,
     vision: Dict[str, Any],
@@ -256,7 +250,7 @@ def render_annotated_freeze_frames(
     out_dir: str,
 ) -> Dict[str, Dict[str, str]]:
     """
-    Extracts P1..P9 freeze frames and renders high-resolution 2x-supersampled telestrator overlays.
+    Extracts P1..P9 freeze frames and renders 2x-supersampled telestrator overlays.
     Returns {p_code: {"raw": filename, "annotated": filename}}.
     """
     os.makedirs(out_dir, exist_ok=True)
@@ -269,293 +263,140 @@ def render_annotated_freeze_frames(
     frames = vision["frames"]
     metrics_by_id = {m["id"]: m for m in analysis["metrics"]}
 
-    p_order = ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]
-    p1_idx = frame_indices["P1"]
-    p4_idx = frame_indices["P4"]
-    p8_idx = frame_indices["P8"]
-
+    p1_idx, p4_idx, p8_idx = frame_indices["P1"], frame_indices["P4"], frame_indices["P8"]
     result_files: Dict[str, Dict[str, str]] = {}
 
-    for p_code in p_order:
+    for p_code in ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]:
         raw_path = raw_paths.get(p_code)
         if not raw_path or not os.path.exists(raw_path):
             continue
 
         base_img = Image.open(raw_path).convert("RGBA")
         w, h = base_img.size
-        S = 2  # 2x supersampling for crisp anti-aliased lines & arcs
-        ow, oh = w * S, h * S
-        overlay = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+        S = 2  # supersampling factor
+        overlay = Image.new("RGBA", (w * S, h * S), (0, 0, 0, 0))
         draw = ImageDraw.Draw(overlay)
 
-        font_title = _load_font(34 * S // 2, bold=True)
-        font_sub = _load_font(23 * S // 2, bold=False)
-        font_pill = _load_font(22 * S // 2, bold=True)
-        font_badge = _load_font(28 * S // 2, bold=True)
+        # One "unit" = 1px on a frame whose short side is 1080px, in supersampled space
+        u = max(0.6, min(w, h) / 1080.0) * S
+        font = _load_font(max(12, int(round(25 * u))), bold=True)
 
         p_info = positions[p_code]
         cur_idx = int(p_info["frameIndex"])
         lm = {k: (v[0] * S, v[1] * S) for k, v in p_info["landmarks"].items()}
 
-        def sc_pt(pt_list: List[float]) -> Tuple[float, float]:
-            return (pt_list[0] * S, pt_list[1] * S)
+        def sc(pt: List[float]) -> Tuple[float, float]:
+            return (pt[0] * S, pt[1] * S)
 
-        # 1. Camera-Specific Telestrator Geometry (Corridors, Tush Line, Head Box, Posts)
+        dash, gap = 11.0 * u, 7.0 * u
+
         if view == "DTL":
-            ball_pt = sc_pt(ref["ball"])
-            shaft_top = sc_pt(ref["shaftPlaneTop"])
-            shoulder_top = sc_pt(ref["shoulderPlaneTop"])
+            ball_pt = sc(ref["ball"])
+            shaft_top = sc(ref["shaftPlaneTop"])
+            shoulder_top = sc(ref["shoulderPlaneTop"])
 
-            # Translucent Hogan Swing-Plane Corridor Wedge
-            draw.polygon(
-                [ball_pt, shaft_top, shoulder_top],
-                fill=(16, 185, 129, 26),
-            )
-            _draw_dashed_line(draw, ball_pt, shaft_top, COL_AMBER, width=4, dash_len=26, gap_len=14)
-            _draw_dashed_line(draw, ball_pt, shoulder_top, COL_CYAN, width=4, dash_len=26, gap_len=14)
-            # Place Shaft Plane label cleanly near the lower-right above the golf ball so it never overlaps the Head Box
-            _draw_pill(draw, (ball_pt[0] + 24, ball_pt[1] - 78), f"Plane {ref['shaftPlaneDeg']}°", font_pill, COL_AMBER)
+            # Swing-plane corridor between the shaft plane and the shoulder plane
+            draw.polygon([ball_pt, shaft_top, shoulder_top], fill=(255, 255, 255, 16))
+            _dashed(draw, ball_pt, shaft_top, _rgba(C_PLANE, 225), 2.6 * u, dash, gap)
+            _dashed(draw, ball_pt, shoulder_top, _rgba(C_BACK, 215), 2.6 * u, dash, gap)
+            _label(draw, (ball_pt[0] + 16 * u, ball_pt[1] - 64 * u), f"Plane {ref['shaftPlaneDeg']}°", font, C_PLANE)
 
-            # Tush Line (Vertical Pelvis Depth Reference)
-            tx = ref["tushLineX"] * S
-            ty_top = ref["tushLineYTop"] * S
-            ty_bot = ref["tushLineYBot"] * S
-            tush_metric = metrics_by_id.get("tush_line", {})
-            tush_col = (
-                _status_rgba(tush_metric.get("status", "tour"))
-                if p_code in ("P5", "P6", "P7", "P8")
-                else (56, 189, 248, 205)
-            )
-            _draw_dashed_line(draw, (tx, ty_top), (tx, ty_bot), tush_col, width=5, dash_len=22, gap_len=12)
-            _draw_pill(draw, (tx - 160, ty_top - 48), "Tush Line", font_pill, tush_col)
+            # Tush line — takes the status color from transition through release
+            tx, ty_top, ty_bot = ref["tushLineX"] * S, ref["tushLineYTop"] * S, ref["tushLineYBot"] * S
+            tush_status = metrics_by_id.get("tush_line", {}).get("status", "tour")
+            tush_col = _status_rgb(tush_status) if p_code in ("P5", "P6", "P7", "P8") else C_WHITE
+            _dashed(draw, (tx, ty_top), (tx, ty_bot), _rgba(tush_col, 200), 2.6 * u, dash, gap)
+            _label(draw, (tx - 8 * u, ty_top - 44 * u), "Tush line", font, tush_col, right=True)
 
-            # Head Box
-            hb = [v * S for v in ref["headBox"]]
-            draw.rounded_rectangle(
-                [hb[0], hb[1], hb[0] + hb[2], hb[1] + hb[3]],
-                radius=14,
-                outline=(56, 189, 248, 195),
-                width=4,
-            )
+            _head_box(draw, ref["headBox"], S, u)
 
-            # P1 Ghost Spine vs Current Spine + Protractor Angle Arc
-            p1_hip = sc_pt(ref["p1Spine"][0])
-            p1_up = sc_pt(ref["p1Spine"][1])
+            # Address spine (ghost) vs current spine with protractor
+            p1_hip, p1_up = sc(ref["p1Spine"][0]), sc(ref["p1Spine"][1])
             if p_code != "P1":
-                _draw_dashed_line(draw, p1_hip, p1_up, (248, 250, 252, 120), width=4, dash_len=16, gap_len=12)
+                _dashed(draw, p1_hip, p1_up, (245, 245, 245, 110), 2.2 * u, 8 * u, 6 * u, shadow=False)
+            cur_hip, cur_up = lm["hipMid"], lm["upperSpine"]
+            spine_col = _status_rgb(p_info["status"])
+            _line(draw, [cur_hip, cur_up], (245, 245, 245, 240), 3.4 * u)
+            vert_ref = (cur_hip[0], cur_hip[1] - 100.0 * u)
+            _dashed(draw, cur_hip, vert_ref, (245, 245, 245, 120), 1.8 * u, 7 * u, 6 * u, shadow=False)
+            spine_deg = round(math.degrees(math.atan2(abs(cur_up[0] - cur_hip[0]), max(1e-3, cur_hip[1] - cur_up[1]))), 1)
+            _angle(draw, cur_hip, vert_ref, cur_up, 52.0 * u, spine_col, f"Spine {spine_deg}°", font, u)
 
-            cur_hip = lm["hipMid"]
-            cur_up = lm["upperSpine"]
-            spine_col = COL_EMERALD if p_info["score"] >= 82 else COL_AMBER
-            draw.line([cur_hip, cur_up], fill=spine_col, width=8)
-            # Vertical reference up from current hip for Spine Angle Arc
-            vert_ref = (cur_hip[0], cur_hip[1] - 180.0)
-            _draw_dashed_line(draw, cur_hip, vert_ref, (248, 250, 252, 150), width=3, dash_len=12, gap_len=10)
-            dx_sp = abs(cur_up[0] - cur_hip[0])
-            dy_sp = max(1e-3, cur_hip[1] - cur_up[1])
-            cur_spine_deg = round(math.degrees(math.atan2(dx_sp, dy_sp)), 1)
-            _draw_angle_arc(
-                draw,
-                cur_hip,
-                vert_ref,
-                cur_up,
-                radius=95.0,
-                color=spine_col,
-                label=f"Spine {cur_spine_deg}°",
-                font=font_pill,
-            )
-
-            # Knee Flex Angle at P1
             if p_code == "P1":
-                draw.line([lm["hipMid"], lm["kneeMid"], lm["ankleMid"]], fill=COL_CYAN, width=6)
+                _line(draw, [lm["hipMid"], lm["kneeMid"], lm["ankleMid"]], (245, 245, 245, 220), 2.8 * u)
                 kf = metrics_by_id.get("knee_flex", {}).get("value", 24.0)
-                _draw_pill(draw, (lm["kneeMid"][0] - 190, lm["kneeMid"][1] - 10), f"Knee Flex {kf}°", font_pill, COL_CYAN)
-
+                _label(draw, (lm["kneeMid"][0] - 18 * u, lm["kneeMid"][1] - 16 * u), f"Knee flex {kf}°", font, C_WHITE, right=True)
         else:
-            # FACE-ON Telestrator Geometry
-            lead_x = ref["leadPostX"] * S
-            trail_x = ref["trailPostX"] * S
-            y_top = ref["postYTop"] * S
-            y_bot = ref["postYBot"] * S
+            lead_x, trail_x = ref["leadPostX"] * S, ref["trailPostX"] * S
+            y_top, y_bot = ref["postYTop"] * S, ref["postYBot"] * S
 
-            # Lead & Trail Stability Posts
-            _draw_dashed_line(draw, (lead_x, y_top), (lead_x, y_bot), COL_EMERALD, width=5, dash_len=24, gap_len=14)
-            _draw_dashed_line(draw, (trail_x, y_top), (trail_x, y_bot), COL_AMBER, width=5, dash_len=24, gap_len=14)
-            _draw_pill(draw, (lead_x, y_bot + 28), "Lead Post", font_pill, COL_EMERALD, center=True)
-            _draw_pill(draw, (trail_x, y_bot + 28), "Trail Post", font_pill, COL_AMBER, center=True)
+            _dashed(draw, (lead_x, y_top), (lead_x, y_bot), _rgba(C_GOOD, 215), 2.6 * u, dash, gap)
+            _dashed(draw, (trail_x, y_top), (trail_x, y_bot), _rgba(C_PLANE, 215), 2.6 * u, dash, gap)
+            _label(draw, (lead_x, y_bot + 26 * u), "Lead post", font, C_GOOD, center=True)
+            _label(draw, (trail_x, y_bot + 26 * u), "Trail post", font, C_PLANE, center=True)
 
-            # Ball Target Vertical Line
-            bx_s = ref["ballLineX"] * S
-            _draw_dashed_line(draw, (bx_s, y_bot - 220), (bx_s, y_bot + 12), (248, 250, 252, 165), width=3, dash_len=12, gap_len=10)
+            bx = ref["ballLineX"] * S
+            _dashed(draw, (bx, y_bot - 120 * u), (bx, y_bot + 6 * u), (245, 245, 245, 150), 1.8 * u, 7 * u, 6 * u, shadow=False)
 
-            # Head Stability Box
-            hb = [v * S for v in ref["headBox"]]
-            draw.rounded_rectangle(
-                [hb[0], hb[1], hb[0] + hb[2], hb[1] + hb[3]],
-                radius=14,
-                outline=COL_CYAN,
-                width=4,
-            )
+            _head_box(draw, ref["headBox"], S, u)
+            _line(draw, [lm["hipMid"], lm["upperSpine"]], (245, 245, 245, 235), 3.2 * u)
 
-            # Spine Axis Line
-            cur_hip = lm["hipMid"]
-            cur_up = lm["upperSpine"]
-            draw.line([cur_hip, cur_up], fill=COL_EMERALD, width=7)
-
-            # Position-Specific FO Angle Overlays
             if p_code in ("P3", "P4"):
-                draw.line([lm["upperSpine"], lm["grip"]], fill=COL_CYAN, width=6)
+                _line(draw, [lm["upperSpine"], lm["grip"]], _rgba(C_BACK, 235), 2.8 * u)
                 w_pct = metrics_by_id.get("lead_arm_top", {}).get("value", 72.0)
-                mid_arm = (0.5 * (lm["upperSpine"][0] + lm["grip"][0]), 0.5 * (lm["upperSpine"][1] + lm["grip"][1]) - 36.0)
-                _draw_pill(draw, mid_arm, f"Arc Width {w_pct}%", font_pill, COL_CYAN, center=True)
+                mid_arm = (0.5 * (lm["upperSpine"][0] + lm["grip"][0]), 0.5 * (lm["upperSpine"][1] + lm["grip"][1]) - 34 * u)
+                _label(draw, mid_arm, f"Arc width {w_pct}%", font, C_BACK, center=True)
             elif p_code in ("P5", "P6") and "leadElbow" in lm:
-                draw.line([lm["leadElbow"], lm["grip"]], fill=COL_CYAN, width=7)
+                _line(draw, [lm["leadElbow"], lm["grip"]], _rgba(C_BACK, 235), 2.8 * u)
                 lag_deg = metrics_by_id.get("wrist_lag", {}).get("value", 88.0)
-                _draw_angle_arc(
-                    draw,
-                    lm["grip"],
-                    lm["leadElbow"],
-                    lm["clubTip"],
-                    radius=82.0,
-                    color=COL_AMBER,
-                    label=f"Lag {lag_deg}°",
-                    font=font_pill,
-                )
+                _angle(draw, lm["grip"], lm["leadElbow"], lm["clubTip"], 44.0 * u, C_PLANE, f"Lag {lag_deg}°", font, u)
             elif p_code == "P7":
                 lean_m = metrics_by_id.get("shaft_lean", {})
-                lean_deg = lean_m.get("value", 4.0)
-                lean_col = _status_rgba(lean_m.get("status", "solid"))
-                vert_up = (lm["clubTip"][0], lm["clubTip"][1] - 240.0)
-                _draw_dashed_line(draw, lm["clubTip"], vert_up, COL_WHITE, width=3, dash_len=12, gap_len=10)
-                _draw_pill(
+                lean_col = _status_rgb(lean_m.get("status", "solid"))
+                vert_up = (lm["clubTip"][0], lm["clubTip"][1] - 130.0 * u)
+                _dashed(draw, lm["clubTip"], vert_up, (245, 245, 245, 170), 1.8 * u, 7 * u, 6 * u, shadow=False)
+                _label(
                     draw,
-                    (lm["grip"][0] + 40, lm["grip"][1] - 50),
-                    f"Shaft Lean {lean_deg:+.1f}°",
-                    font_pill,
+                    (lm["grip"][0] + 28 * u, lm["grip"][1] - 48 * u),
+                    f"Shaft lean {lean_m.get('value', 4.0):+.1f}°",
+                    font,
                     lean_col,
                 )
 
-        # 2. Progressive Swing Path Arcs (Backswing in Cyan, Downswing in Orange/Emerald)
+        # Swing paths: backswing (blue) to the top, downswing (orange) through release
+        def _pts(i0: int, i1: int, key: str) -> List[Tuple[float, float]]:
+            if key == "grip":
+                return [(float(frames[i]["grip"]["x"]) * S, float(frames[i]["grip"]["y"]) * S) for i in range(i0, i1 + 1)]
+            return [(float(frames[i]["shaft"]["tipX"]) * S, float(frames[i]["shaft"]["tipY"]) * S) for i in range(i0, i1 + 1)]
+
         if cur_idx > p1_idx:
-            bs_end = min(cur_idx, p4_idx)
-            bs_hand_pts = [
-                (float(frames[i]["grip"]["x"]) * S, float(frames[i]["grip"]["y"]) * S)
-                for i in range(p1_idx, bs_end + 1)
-            ]
-            bs_club_pts = [
-                (float(frames[i]["shaft"]["tipX"]) * S, float(frames[i]["shaft"]["tipY"]) * S)
-                for i in range(p1_idx, bs_end + 1)
-            ]
-            _draw_glow_polyline(draw, bs_hand_pts, (56, 189, 248, 210), width=5, arrows=False)
-            _draw_glow_polyline(draw, bs_club_pts, COL_CYAN, width=7, arrows=True)
-
+            end = min(cur_idx, p4_idx)
+            _path(draw, _pts(p1_idx, end, "grip"), (245, 245, 245, 120), 1.8 * u, u, arrow=False, shadow=False)
+            _path(draw, _pts(p1_idx, end, "tip"), _rgba(C_BACK, 240), 3.6 * u, u, arrow=True)
         if cur_idx > p4_idx:
-            ds_end = min(cur_idx, min(len(frames) - 1, p8_idx + 1))
-            ds_hand_pts = [
-                (float(frames[i]["grip"]["x"]) * S, float(frames[i]["grip"]["y"]) * S)
-                for i in range(p4_idx, ds_end + 1)
-            ]
-            ds_club_pts = [
-                (float(frames[i]["shaft"]["tipX"]) * S, float(frames[i]["shaft"]["tipY"]) * S)
-                for i in range(p4_idx, ds_end + 1)
-            ]
-            _draw_glow_polyline(draw, ds_hand_pts, (16, 185, 129, 215), width=5, arrows=False)
-            _draw_glow_polyline(draw, ds_club_pts, COL_ORANGE, width=8, arrows=True)
+            end = min(cur_idx, min(len(frames) - 1, p8_idx + 1))
+            _path(draw, _pts(p4_idx, end, "grip"), (245, 245, 245, 120), 1.8 * u, u, arrow=False, shadow=False)
+            _path(draw, _pts(p4_idx, end, "tip"), _rgba(C_DOWN, 245), 3.8 * u, u, arrow=True)
 
-        # 3. Highlight Current Club Shaft & Ball Marker
-        draw.line([lm["grip"], lm["clubTip"]], fill=COL_WHITE, width=9)
-        draw.line([lm["grip"], lm["clubTip"]], fill=COL_AMBER, width=5)
-        for pt_marker, col_m, rad in [(lm["grip"], COL_CYAN, 11), (lm["clubTip"], COL_ORANGE, 13), (lm["hipMid"], COL_EMERALD, 10)]:
-            draw.ellipse(
-                [pt_marker[0] - rad, pt_marker[1] - rad, pt_marker[0] + rad, pt_marker[1] + rad],
-                fill=col_m,
-                outline=COL_WHITE,
-                width=3,
-            )
+        # Current shaft, grip, clubhead and pelvis markers
+        _line(draw, [lm["grip"], lm["clubTip"]], (245, 245, 245, 245), 3.0 * u)
+        _dot(draw, lm["grip"], 3.6 * u, (245, 245, 245, 255), ring_w=1.2 * u)
+        _dot(draw, lm["clubTip"], 4.4 * u, _rgba(C_DOWN, 255), ring_w=1.2 * u)
+        _dot(draw, lm["hipMid"], 3.2 * u, (245, 245, 245, 230), ring_w=1.2 * u)
 
-        ball_sc = sc_pt(ref["ball"])
         if cur_idx <= frame_indices["P7"]:
-            r_ball = 16.0
+            b = sc(ref["ball"])
+            r_ball = 8.0 * u
             draw.ellipse(
-                [ball_sc[0] - r_ball, ball_sc[1] - r_ball, ball_sc[0] + r_ball, ball_sc[1] + r_ball],
-                outline=COL_AMBER,
-                width=4,
+                [b[0] - r_ball, b[1] - r_ball, b[0] + r_ball, b[1] + r_ball],
+                outline=(245, 245, 245, 210),
+                width=max(1, int(round(2.0 * u))),
             )
 
-        # 4. Top-Left Broadcast Header & Grade Badge + Bottom Telemetry Strip
-        margin = 36
-        header_rect = [margin, margin, ow - margin, margin + 128]
-        draw.rounded_rectangle(header_rect, radius=24, fill=COL_SLATE_BG, outline=COL_PANEL_BORDER, width=3)
-
-        p_badge_col = _status_rgba(p_info["status"])
-        draw.rounded_rectangle(
-            [margin + 22, margin + 22, margin + 128, margin + 106],
-            radius=16,
-            fill=(p_badge_col[0], p_badge_col[1], p_badge_col[2], 215),
-            outline=COL_WHITE,
-            width=3,
-        )
-        draw.text((margin + 44, margin + 40), p_code, font=font_title, fill=(10, 15, 28, 255))
-
-        draw.text(
-            (margin + 152, margin + 24),
-            f"{p_info['name'].upper()}  •  {view}",
-            font=font_title,
-            fill=COL_WHITE,
-        )
-        draw.text(
-            (margin + 152, margin + 74),
-            f"t = {p_info['timestamp']:.2f}s  (Frame #{cur_idx})  —  {p_info['subtitle']}",
-            font=font_sub,
-            fill=(148, 163, 184, 240),
-        )
-
-        # Right-side Grade Pill inside header
-        grade_text = f"{p_info['grade']}  •  {int(round(p_info['score']))}"
-        gb = draw.textbbox((0, 0), grade_text, font=font_badge)
-        gw_box = (gb[2] - gb[0]) + 48
-        gx0 = ow - margin - gw_box - 24
-        draw.rounded_rectangle(
-            [gx0, margin + 26, gx0 + gw_box, margin + 102],
-            radius=18,
-            fill=(p_badge_col[0], p_badge_col[1], p_badge_col[2], 55),
-            outline=p_badge_col,
-            width=4,
-        )
-        draw.text((gx0 + 24, margin + 44), grade_text, font=font_badge, fill=COL_WHITE)
-
-        # Bottom Callout Telemetry Bar + Path Legend
-        bot_h = 124
-        bot_rect = [margin, oh - margin - bot_h, ow - margin, oh - margin]
-        draw.rounded_rectangle(bot_rect, radius=22, fill=COL_SLATE_BG, outline=COL_PANEL_BORDER, width=3)
-        draw.text(
-            (margin + 28, oh - margin - bot_h + 22),
-            p_info["callout"],
-            font=font_badge,
-            fill=COL_WHITE,
-        )
-        legend_y = oh - margin - 44
-        draw.line([(margin + 28, legend_y + 10), (margin + 76, legend_y + 10)], fill=COL_CYAN, width=7)
-        draw.text((margin + 88, legend_y - 4), "Backswing Arc", font=font_sub, fill=(203, 213, 225, 235))
-        draw.line([(margin + 310, legend_y + 10), (margin + 358, legend_y + 10)], fill=COL_ORANGE, width=7)
-        draw.text((margin + 370, legend_y - 4), "Downswing Slot Arc", font=font_sub, fill=(203, 213, 225, 235))
-        draw.line([(margin + 645, legend_y + 10), (margin + 693, legend_y + 10)], fill=COL_AMBER, width=6)
-        draw.text(
-            (margin + 705, legend_y - 4),
-            "Shaft Plane Corridor" if view == "DTL" else "Stance / Lag Reference",
-            font=font_sub,
-            fill=(203, 213, 225, 235),
-        )
-
-        # Downsample 2x overlay cleanly and composite over crystal-clear raw frame
         smooth_overlay = overlay.resize((w, h), resample=Image.Resampling.LANCZOS)
         composited = Image.alpha_composite(base_img, smooth_overlay).convert("RGB")
         annot_path = os.path.join(out_dir, f"{p_code}_annotated.jpg")
         composited.save(annot_path, format="JPEG", quality=93, subsampling=0)
-
-        result_files[p_code] = {
-            "raw": os.path.basename(raw_path),
-            "annotated": os.path.basename(annot_path),
-        }
+        result_files[p_code] = {"raw": os.path.basename(raw_path), "annotated": os.path.basename(annot_path)}
 
     return result_files
