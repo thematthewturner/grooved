@@ -8,6 +8,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
+from norms import NORMS, SCORING_VERSION, band_score, is_plausible, metric_score, metric_z, norm_payload, score_from_z
+
 
 P_POSITION_INFO: Dict[str, Dict[str, str]] = {
     "P1": {"name": "Address", "subtitle": "Athletic posture, balance & shaft plane baseline"},
@@ -91,30 +93,6 @@ def _point_to_line_signed_dist(
     # Cross product in screen coords (x right, y down):
     # If line goes from ball (bottom-right) to shoulder/grip (upper-left), vx < 0, vy < 0
     return ((pt[0] - line_a[0]) * vy - (pt[1] - line_a[1]) * vx) / norm
-
-
-def _score_corridor(
-    val: float,
-    ideal_min: float,
-    ideal_max: float,
-    tol_low: float,
-    tol_high: float,
-) -> float:
-    """Returns a 0..100 biomechanical grade for a metric vs target corridor."""
-    if ideal_min <= val <= ideal_max:
-        # Bonus precision near center of corridor (93..100)
-        mid = 0.5 * (ideal_min + ideal_max)
-        half = max(1e-5, 0.5 * (ideal_max - ideal_min))
-        centrality = 1.0 - abs(val - mid) / half
-        return round(93.0 + 7.0 * centrality, 1)
-    if val < ideal_min:
-        err = ideal_min - val
-        score = 92.0 - 52.0 * (err / max(1e-4, tol_low))
-        return round(max(32.0, min(92.0, score)), 1)
-    else:
-        err = val - ideal_max
-        score = 92.0 - 52.0 * (err / max(1e-4, tol_high))
-        return round(max(32.0, min(92.0, score)), 1)
 
 
 def _letter_grade(score: float) -> str:
@@ -475,7 +453,7 @@ def analyze_swing(
     backswing_sec = max(0.05, t_p4 - t_p1)
     downswing_sec = max(0.03, t_p7 - t_p4)
     tempo_ratio = round(backswing_sec / downswing_sec, 2)
-    tempo_score = _score_corridor(tempo_ratio, 2.55, 3.45, 0.95, 1.25)
+    tempo_score = metric_score("tempo", tempo_ratio)
 
     # Full Swing Path Arcs (Hand Arc + Clubhead Arc) divided into Backswing (P1..P4) and Downswing (P4..P8)
     backswing_hand_arc = [
@@ -562,14 +540,14 @@ def analyze_swing(
         finish_spine_deg = round(_angle_from_vertical_deg(lm["P9"]["hipMid"], lm["P9"]["upperSpine"]), 1)
 
         # Score each DTL metric against Tour Corridors
-        s_spine_p1 = _score_corridor(spine_p1, 32.0, 44.0, 10.0, 10.0)
-        s_knee_p1 = _score_corridor(knee_flex_p1, 18.0, 32.0, 10.0, 12.0)
-        s_early_ext = _score_corridor(early_ext_pct, -3.5, 4.5, 8.0, 11.0)
-        s_posture_ret = _score_corridor(spine_delta_p7, -4.5, 4.5, 9.0, 9.0)
-        s_transition = _score_corridor(plane_transition_delta, -6.5, 2.5, 8.0, 9.5)
-        s_delivery_plane = _score_corridor(p6_vs_corridor, -4.0, 9.0, 9.0, 11.0)
-        s_head_box = _score_corridor(head_vert_pct, -4.0, 7.0, 9.0, 9.0)
-        s_finish = _score_corridor(finish_spine_deg, 0.0, 15.0, 8.0, 14.0)
+        s_spine_p1 = metric_score("spine_address", spine_p1)
+        s_knee_p1 = metric_score("knee_flex", knee_flex_p1)
+        s_early_ext = metric_score("tush_line", early_ext_pct)
+        s_posture_ret = metric_score("posture_retention", spine_delta_p7)
+        s_transition = metric_score("plane_transition", plane_transition_delta)
+        s_delivery_plane = metric_score("delivery_plane", p6_vs_corridor)
+        s_head_box = metric_score("head_box", head_vert_pct)
+        s_finish = metric_score("finish_balance", finish_spine_deg)
 
         metrics = [
             {
@@ -709,7 +687,7 @@ def analyze_swing(
                 "position": "P4",
                 "value": tempo_ratio,
                 "unit": ":1",
-                "tourRange": "2.6:1 – 3.4:1",
+                "tourRange": "2.5:1 – 3.5:1",
                 "idealMin": 2.55,
                 "idealMax": 3.45,
                 "score": tempo_score,
@@ -805,9 +783,9 @@ def analyze_swing(
         # Per-position P1..P9 grades & specific callouts
         p_scores_map = {
             "P1": round(0.55 * s_spine_p1 + 0.45 * s_knee_p1, 1),
-            "P2": _score_corridor(p2_hand_plane - shaft_plane_deg, -8.0, 9.0, 10.0, 12.0),
-            "P3": _score_corridor(p3_hand_plane - shaft_plane_deg, -4.0, 14.0, 10.0, 12.0),
-            "P4": round(0.55 * _score_corridor(trail_elbow_p4, 70.0, 108.0, 18.0, 22.0) + 0.45 * tempo_score, 1),
+            "P2": band_score(p2_hand_plane - shaft_plane_deg, -8.0, 9.0),
+            "P3": band_score(p3_hand_plane - shaft_plane_deg, -4.0, 14.0),
+            "P4": round(0.55 * band_score(trail_elbow_p4, 70.0, 108.0) + 0.45 * tempo_score, 1),
             "P5": s_transition,
             "P6": s_delivery_plane,
             "P7": round(0.45 * s_early_ext + 0.35 * s_posture_ret + 0.20 * s_head_box, 1),
@@ -893,15 +871,15 @@ def analyze_swing(
         hand_ext_p8_pct = round((_dist(lm["P8"]["grip"], lm["P8"]["upperSpine"]) / torso_len) * 100.0, 1)
 
         # Score FO Metrics
-        s_spine_p1 = _score_corridor(spine_tilt_away_p1, 2.0, 11.0, 6.0, 8.0)
-        s_stance = _score_corridor(stance_ratio, 0.98, 1.38, 0.25, 0.30)
-        s_sway_p4 = _score_corridor(hip_shift_p4_pct, -8.0, 8.0, 10.0, 12.0)
-        s_lead_arm = _score_corridor(hand_width_p4_pct, 52.0, 95.0, 18.0, 20.0)
-        s_lag_p6 = _score_corridor(lag_p6, 65.0, 112.0, 18.0, 24.0)
-        s_weight_p7 = _score_corridor(hip_shift_p7_pct, 7.0, 30.0, 12.0, 14.0)
-        s_shaft_lean = _score_corridor(shaft_lean_p7, 1.5, 13.0, 8.0, 9.0)
-        s_head_fo = _score_corridor(abs(head_sway_p4_pct), 0.0, 9.0, 5.0, 11.0)
-        s_ext_p8 = _score_corridor(hand_ext_p8_pct, 50.0, 98.0, 18.0, 20.0)
+        s_spine_p1 = metric_score("secondary_tilt", spine_tilt_away_p1)
+        s_stance = metric_score("stance_width", stance_ratio)
+        s_sway_p4 = metric_score("hip_sway", hip_shift_p4_pct)
+        s_lead_arm = metric_score("lead_arm_top", hand_width_p4_pct)
+        s_lag_p6 = metric_score("wrist_lag", lag_p6)
+        s_weight_p7 = metric_score("weight_shift", hip_shift_p7_pct)
+        s_shaft_lean = metric_score("shaft_lean", shaft_lean_p7)
+        s_head_fo = metric_score("head_stability_fo", abs(head_sway_p4_pct))
+        s_ext_p8 = band_score(hand_ext_p8_pct, 50.0, 98.0)
 
         metrics = [
             {
@@ -1050,7 +1028,7 @@ def analyze_swing(
                 "position": "P4",
                 "value": tempo_ratio,
                 "unit": ":1",
-                "tourRange": "2.6:1 – 3.4:1",
+                "tourRange": "2.5:1 – 3.5:1",
                 "idealMin": 2.55,
                 "idealMax": 3.45,
                 "score": tempo_score,
@@ -1119,8 +1097,8 @@ def analyze_swing(
 
         p_scores_map = {
             "P1": round(0.55 * s_spine_p1 + 0.45 * s_stance, 1),
-            "P2": round(0.55 * s_head_fo + 0.45 * _score_corridor(hand_width_p3_pct, 52.0, 98.0, 18.0, 20.0), 1),
-            "P3": _score_corridor(hand_width_p3_pct, 52.0, 98.0, 18.0, 20.0),
+            "P2": round(0.55 * s_head_fo + 0.45 * band_score(hand_width_p3_pct, 52.0, 98.0), 1),
+            "P3": band_score(hand_width_p3_pct, 52.0, 98.0),
             "P4": round(0.40 * s_sway_p4 + 0.35 * s_lead_arm + 0.25 * tempo_score, 1),
             "P5": round(0.55 * s_weight_p7 + 0.45 * s_lag_p6, 1),
             "P6": s_lag_p6,
@@ -1148,6 +1126,20 @@ def analyze_swing(
             "diagnosis": "All primary posture, plane, lag, and tempo checkpoints fall inside Tour biomechanical corridors.",
             "drill": "Random-Target Tempo Maintenance: Alternate clubs and targets on every ball while holding your 3:1 rhythm and balanced 3-second P9 finish.",
         })
+
+    for m in metrics:
+        if m["id"] not in NORMS:
+            continue
+        npay = norm_payload(m["id"])
+        z = metric_z(m["id"], float(m["value"]))
+        m["idealMin"], m["idealMax"] = npay["lo"], npay["hi"]
+        m["tourMean"], m["tourSd"] = npay["mean"], npay["sd"]
+        m["normBasis"] = npay["basis"]
+        m["z"] = round(z, 2)
+        m["score"] = score_from_z(z)
+        m["status"] = _status_tag(m["score"])
+        m["inTourWindow"] = abs(z) <= 1.645
+        m["plausible"] = is_plausible(m["id"], float(m["value"]))
 
     for p_code in ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"]:
         idx = p_idx[p_code]
@@ -1224,6 +1216,7 @@ def analyze_swing(
         "fps": round(fps, 1),
         "duration": round(float(vision["duration"]), 2),
         "frameCount": len(frames),
+        "scoringVersion": SCORING_VERSION,
         "overallScore": overall_score,
         "overallGrade": _letter_grade(overall_score),
         "categories": categories,

@@ -6,23 +6,26 @@ final class SaveImageBridge: NSObject, WKScriptMessageHandler {
     weak var parentWindow: NSWindow?
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "saveImage",
+        guard message.name == "saveImage" || message.name == "saveFile",
               let dict = message.body as? [String: String],
               let filename = dict["filename"],
               let dataUrl = dict["dataUrl"],
               let commaIdx = dataUrl.firstIndex(of: ",") else { return }
 
         let base64Str = String(dataUrl[dataUrl.index(after: commaIdx)...])
-        guard let pngData = Data(base64Encoded: base64Str) else { return }
+        guard let fileData = Data(base64Encoded: base64Str) else { return }
 
         let panel = NSSavePanel()
         panel.nameFieldStringValue = filename
-        panel.allowedContentTypes = [.png]
+        let ext = (filename as NSString).pathExtension
+        if let type = UTType(filenameExtension: ext) {
+            panel.allowedContentTypes = [type]
+        }
         panel.canCreateDirectories = true
 
         let handler: (NSApplication.ModalResponse) -> Void = { resp in
             if resp == .OK, let url = panel.url {
-                try? pngData.write(to: url)
+                try? fileData.write(to: url)
             }
         }
         if let win = parentWindow {
@@ -60,14 +63,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
             backing: .buffered,
             defer: false
         )
-        window.title = "Grooved — Golf Swing Studio"
+        window.title = "Grooved"
         window.titlebarAppearsTransparent = true
-        window.backgroundColor = NSColor(calibratedRed: 0.027, green: 0.043, blue: 0.078, alpha: 1.0)
+        window.backgroundColor = NSColor(calibratedRed: 0.078, green: 0.078, blue: 0.078, alpha: 1.0)
         window.minSize = NSSize(width: 1100, height: 700)
 
         let contentController = WKUserContentController()
         saveBridge.parentWindow = window
         contentController.add(saveBridge, name: "saveImage")
+        contentController.add(saveBridge, name: "saveFile")
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
@@ -81,10 +85,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 
         // Instant sleek splash screen while embedded Python server spins up
         let splashHTML = """
-        <!DOCTYPE html><html><body style="margin:0;height:100vh;background:#070b14;color:#f8fafc;font-family:-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
-          <div style="width:58px;height:58px;border-radius:16px;background:linear-gradient(135deg,#10b981,#0284c7);display:grid;place-items:center;font-size:30px;box-shadow:0 10px 30px rgba(16,185,129,0.35);">⛳</div>
-          <div style="font-size:20px;font-weight:700;letter-spacing:-0.02em;">Grooved</div>
-          <div style="font-size:13px;color:#94a3b8;">Starting Apple Silicon Vision Studio...</div>
+        <!DOCTYPE html><html><body style="margin:0;height:100vh;background:#141414;color:#ececec;font-family:-apple-system,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;">
+          <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="#338ced" stroke-width="1.4" stroke-linecap="round"><path d="M4.5 18.5A9.5 9.5 0 0 1 19.5 7"/><circle cx="19.5" cy="7" r="1.6" fill="#338ced" stroke="none"/><path d="M3 21h8"/></svg>
+          <div style="font-size:17px;font-weight:600;letter-spacing:0.01em;">Grooved</div>
+          <div style="font-size:12px;color:#7a7a7a;">Starting studio…</div>
         </body></html>
         """
         webView.loadHTMLString(splashHTML, baseURL: nil)
@@ -101,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         NSApp.activate(ignoringOtherApps: true)
 
         startBackendServer()
-        pollUntilServerReady(attemptsLeft: 60)
+        pollUntilServerReady()
     }
 
     private func resolvePaths() -> (resourceRoot: String, dataDir: String, samplesDir: String, pythonBin: String) {
@@ -140,6 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         return (resourceRoot, dataDir, samplesDir, pythonBin)
     }
 
+    private var didLoadStudio = false
+
     private func startBackendServer() {
         let paths = resolvePaths()
         let serverScript = (paths.resourceRoot as NSString).appendingPathComponent("backend/server.py")
@@ -147,11 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: paths.pythonBin)
-        proc.arguments = [serverScript, "--port", "\(port)"]
+        proc.arguments = ["-B", serverScript, "--port", "\(port)"]
+        proc.currentDirectoryURL = URL(fileURLWithPath: paths.resourceRoot)
 
         var env = ProcessInfo.processInfo.environment
         let extraPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env["PATH"] = extraPath + (env["PATH"].map { ":\($0)" } ?? "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
         env["GROOVED_RESOURCE_ROOT"] = paths.resourceRoot
         env["GROOVED_ENGINE_BIN"] = engineBin
         env["GROOVED_DATA_DIR"] = paths.dataDir
@@ -162,22 +171,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         backendProcess = proc
     }
 
-    private func pollUntilServerReady(attemptsLeft: Int) {
-        guard attemptsLeft > 0 else { return }
+    private func pollUntilServerReady(attemptsLeft: Int = 1200) {
+        guard !didLoadStudio, attemptsLeft > 0 else { return }
         let url = URL(string: "http://127.0.0.1:\(port)/api/swings")!
-        let task = URLSession.shared.dataTask(with: url) { [weak self] _, resp, _ in
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.5
+        let task = URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    guard let self = self, !self.didLoadStudio else { return }
+                    self.didLoadStudio = true
                     self.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/")!))
                 }
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    self?.pollUntilServerReady(attemptsLeft: attemptsLeft - 1)
+                    guard let self = self, !self.didLoadStudio else { return }
+                    if let proc = self.backendProcess, !proc.isRunning {
+                        self.startBackendServer()
+                    }
+                    self.pollUntilServerReady(attemptsLeft: attemptsLeft - 1)
                 }
             }
         }
         task.resume()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        didLoadStudio = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.pollUntilServerReady(attemptsLeft: 600)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -188,6 +211,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         if let proc = backendProcess, proc.isRunning {
             proc.terminate()
         }
+    }
+
+    // MARK: - External links (report references) open in the default browser
+    private func isExternal(_ url: URL?) -> Bool {
+        guard let url = url, let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return false }
+        let host = url.host?.lowercased() ?? ""
+        return host != "127.0.0.1" && host != "localhost"
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if navigationAction.navigationType == .linkActivated, isExternal(navigationAction.request.url) {
+            NSWorkspace.shared.open(navigationAction.request.url!)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url, isExternal(url) {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
     }
 
     // MARK: - Native Finder File Upload Panel (<input type="file" multiple>)
@@ -267,6 +322,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNaviga
         appMenu.addItem(withTitle: "Hide Grooved", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "Quit Grooved", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
 
         let viewMenuItem = NSMenuItem()
         mainMenu.addItem(viewMenuItem)
