@@ -2,6 +2,7 @@
 
 const state = {
   swings: [],
+  tourComps: [],
   referenceByView: { DTL: null, FO: null },
   summary: {},
   filter: "ALL",
@@ -31,7 +32,9 @@ const els = {
   btnPlayPause: document.getElementById("btnPlayPause"),
   btnStepFwd: document.getElementById("btnStepFwd"),
   speedSelect: document.getElementById("speedSelect"),
+  compQuickBar: document.getElementById("compQuickBar"),
   primaryWrap: document.getElementById("primaryWrap"),
+  primaryRoleBadge: document.getElementById("primaryRoleBadge"),
   freezeImg: document.getElementById("freezeImg"),
   swingVideo: document.getElementById("swingVideo"),
   liveSvg: document.getElementById("liveSvg"),
@@ -70,9 +73,61 @@ function drawingKey() {
   return `${state.selectedSwingId}:${state.mode === "video" ? "video" : state.selectedPos}`;
 }
 
+function findCompareTarget(id) {
+  return state.tourComps.find((c) => c.id === id) || state.swings.find((s) => s.id === id) || null;
+}
+
+function computeLiveComparison(swing, comp) {
+  if (!swing || !comp || swing.id === comp.id) return null;
+  if (swing.cameraView !== comp.cameraView) {
+    return {
+      compName: comp.title,
+      isTourComp: !!comp.isTourComp,
+      viewMismatch: true,
+      compView: comp.cameraView,
+      deltas: [],
+    };
+  }
+  const compById = Object.fromEntries((comp.metrics || []).map((m) => [m.id, m]));
+  const deltas = [];
+  let sumSim = 0;
+  for (const m of swing.metrics || []) {
+    const cm = compById[m.id];
+    if (!cm) continue;
+    const diff = Number((m.value - cm.value).toFixed(1));
+    const tol = Math.max(1.0, (m.idealMax - m.idealMin) * 0.75);
+    const sim = Math.max(0, Math.min(100, 100 - (Math.abs(diff) / tol) * 35));
+    sumSim += sim;
+    deltas.push({
+      label: m.label,
+      position: m.position,
+      unit: m.unit,
+      current: m.value,
+      reference: cm.value,
+      delta: diff,
+      absNorm: Math.abs(diff) / tol,
+    });
+  }
+  deltas.sort((a, b) => b.absNorm - a.absNorm);
+  const simScore = deltas.length ? sumSim / deltas.length : 0;
+  const simGrade = simScore >= 90 ? "A+" : simScore >= 82 ? "A" : simScore >= 74 ? "B+" : simScore >= 65 ? "B" : "C";
+  return {
+    compName: comp.title,
+    isTourComp: !!comp.isTourComp,
+    viewMismatch: false,
+    similarityScore: simScore,
+    similarityGrade: simGrade,
+    tempoCurrent: swing.tempo?.ratio,
+    tempoComp: comp.tempo?.ratio,
+    deltas,
+  };
+}
+
 async function fetchLibrary() {
-  const res = await fetch("/api/swings");
-  const data = await res.json();
+  const [swingsRes, compsRes] = await Promise.all([fetch("/api/swings"), fetch("/api/tour-comps")]);
+  const data = await swingsRes.json();
+  const compData = await compsRes.json();
+  state.tourComps = compData.comps || [];
   applyServerPayload(data);
 }
 
@@ -196,12 +251,16 @@ function renderStage() {
     els.speedGroup.classList.add("hidden");
     els.videoScrubberBar.classList.add("hidden");
     els.compareWrap.classList.add("hidden");
+    els.compQuickBar.classList.add("hidden");
+    els.primaryRoleBadge.classList.add("hidden");
     els.freezeImg.classList.remove("hidden");
 
     els.freezeImg.src = state.showMarkup ? posInfo.annotatedUrl : posInfo.rawUrl;
   } else if (state.mode === "video") {
     els.freezeImg.classList.add("hidden");
     els.compareWrap.classList.add("hidden");
+    els.compQuickBar.classList.add("hidden");
+    els.primaryRoleBadge.classList.add("hidden");
     els.swingVideo.classList.remove("hidden");
     els.liveSvg.classList.toggle("hidden", !state.showMarkup);
     els.speedGroup.classList.remove("hidden");
@@ -228,30 +287,71 @@ function renderStage() {
     els.videoScrubberBar.classList.add("hidden");
     els.freezeImg.classList.remove("hidden");
     els.compareWrap.classList.remove("hidden");
+    els.primaryRoleBadge.classList.remove("hidden");
+    els.primaryRoleBadge.textContent = `YOU • ${s.title} (${s.cameraView})`;
 
     els.freezeImg.src = state.showMarkup ? posInfo.annotatedUrl : posInfo.rawUrl;
 
-    // Populate compare dropdown (prefer pinned reference of same view, then other swings of same view)
+    const comps = state.tourComps || [];
     const peers = state.swings.filter((x) => x.id !== s.id);
+    const allTargets = [...comps, ...peers];
     const refId = state.referenceByView[s.cameraView];
-    if (!state.compareSwingId || state.compareSwingId === s.id || !peers.some((x) => x.id === state.compareSwingId)) {
+
+    if (!state.compareSwingId || state.compareSwingId === s.id || !allTargets.some((x) => x.id === state.compareSwingId)) {
+      const sameViewComp = comps.find((c) => c.cameraView === s.cameraView);
       const sameViewRef = peers.find((x) => x.id === refId);
       const sameViewAny = peers.find((x) => x.cameraView === s.cameraView);
-      state.compareSwingId = (sameViewRef || sameViewAny || peers[0] || s).id;
+      state.compareSwingId = (sameViewComp || comps[0] || sameViewRef || sameViewAny || peers[0] || s).id;
     }
 
-    els.compareSelect.innerHTML = peers.length
-      ? peers
+    if (comps.length) {
+      els.compQuickBar.classList.remove("hidden");
+      const sortedComps = [...comps].sort((a, b) => (a.cameraView === s.cameraView ? -1 : 1) - (b.cameraView === s.cameraView ? -1 : 1));
+      els.compQuickBar.innerHTML =
+        `<span class="comp-quick-label">🏆 Pro Tour Comps:</span>` +
+        sortedComps
+          .map((c) => {
+            const viewMatch = c.cameraView === s.cameraView;
+            const viewTag = c.cameraView === "DTL" ? "DTL" : "FO";
+            return `<button class="comp-pill ${c.id === state.compareSwingId ? "active" : ""}" data-comp-id="${c.id}">
+              <span>${c.player}</span>
+              <span class="comp-pill-view ${viewMatch ? "match" : ""}">${c.club} · ${viewTag}</span>
+            </button>`;
+          })
+          .join("");
+      els.compQuickBar.querySelectorAll(".comp-pill").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.compareSwingId = btn.dataset.compId;
+          renderStage();
+          renderInspector();
+        });
+      });
+    } else {
+      els.compQuickBar.classList.add("hidden");
+    }
+
+    const compOpts = comps.length
+      ? `<optgroup label="🏆 Pro Tour Comps">${comps
+          .map(
+            (c) =>
+              `<option value="${c.id}" ${c.id === state.compareSwingId ? "selected" : ""}>${c.title} (${c.overallGrade})</option>`
+          )
+          .join("")}</optgroup>`
+      : "";
+    const peerOpts = peers.length
+      ? `<optgroup label="📁 My Swings">${peers
           .map(
             (p) =>
               `<option value="${p.id}" ${p.id === state.compareSwingId ? "selected" : ""}>${p.title} (${p.overallGrade})${
                 state.referenceByView[p.cameraView] === p.id ? " ★" : ""
               }</option>`
           )
-          .join("")
-      : `<option value="${s.id}">${s.title} (Self)</option>`;
+          .join("")}</optgroup>`
+      : "";
 
-    const compSwing = state.swings.find((x) => x.id === state.compareSwingId) || s;
+    els.compareSelect.innerHTML = compOpts || peerOpts ? `${compOpts}${peerOpts}` : `<option value="${s.id}">${s.title} (Self)</option>`;
+
+    const compSwing = findCompareTarget(state.compareSwingId) || s;
     const compPos = compSwing.positions[state.selectedPos] || compSwing.positions.P7;
     els.compareImg.src = state.showMarkup ? compPos.annotatedUrl : compPos.rawUrl;
   }
@@ -408,6 +508,44 @@ function renderInspector() {
     })
     .join("");
 
+  const liveComp = state.mode === "compare" ? computeLiveComparison(s, findCompareTarget(state.compareSwingId)) : null;
+  const compBlockHtml = liveComp
+    ? liveComp.viewMismatch
+      ? `<div class="ref-box" style="border-color:rgba(251,191,36,0.4);">
+           <div class="section-hdr" style="color:#fde047;margin-bottom:4px;">
+             <span>🏆 vs ${liveComp.compName}</span>
+             <span>${liveComp.compView} View</span>
+           </div>
+           <div style="font-size:11px;color:var(--text-muted);">
+             Switch to a ${s.cameraView} Pro Comp (or select a ${liveComp.compView} swing) for angle-by-angle delta matching.
+           </div>
+         </div>`
+      : `<div class="ref-box" style="border-color:rgba(56,189,248,0.45);background:rgba(56,189,248,0.08);">
+           <div class="section-hdr" style="color:var(--cyan);margin-bottom:6px;">
+             <span>${liveComp.isTourComp ? "🏆" : "⚖️"} vs ${liveComp.compName}</span>
+             <span>${liveComp.similarityGrade} (${Math.round(liveComp.similarityScore)}% Match)</span>
+           </div>
+           ${
+             liveComp.tempoCurrent && liveComp.tempoComp
+               ? `<div class="delta-row" style="margin-bottom:4px;padding-bottom:4px;border-bottom:1px solid rgba(148,163,184,0.18);">
+                    <span>Tempo Ratio</span>
+                    <span style="font-family:var(--font-mono)">${liveComp.tempoCurrent}:1 vs <strong>${liveComp.tempoComp}:1</strong></span>
+                  </div>`
+               : ""
+           }
+           ${liveComp.deltas
+             .slice(0, 6)
+             .map(
+               (d) => `
+             <div class="delta-row">
+               <span>${d.label} (${d.position})</span>
+               <span style="font-family:var(--font-mono)">${d.current}${d.unit} vs ${d.reference}${d.unit} (<strong>${d.delta >= 0 ? "+" : ""}${d.delta}${d.unit}</strong>)</span>
+             </div>`
+             )
+             .join("")}
+         </div>`
+    : "";
+
   const refBlockHtml = s.referenceComparison
     ? `
       <div class="ref-box">
@@ -502,6 +640,7 @@ function renderInspector() {
       <button class="tool-btn" id="btnDeleteSwing" style="color:var(--coral)">🗑</button>
     </div>
 
+    ${compBlockHtml}
     ${refBlockHtml}
 
     <div class="section-hdr">
@@ -801,6 +940,7 @@ document.querySelectorAll(".mode-tab").forEach((tab) => {
     tab.classList.add("active");
     state.mode = tab.dataset.mode;
     renderStage();
+    renderInspector();
   });
 });
 
@@ -854,6 +994,7 @@ els.btnClearDraw.addEventListener("click", () => {
 els.compareSelect.addEventListener("change", () => {
   state.compareSwingId = els.compareSelect.value;
   renderStage();
+  renderInspector();
 });
 
 els.btnExportFrame.addEventListener("click", () => {

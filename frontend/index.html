@@ -92,9 +92,12 @@
         </div>
       </div>
 
+      <div class="comp-quick-bar hidden" id="compQuickBar"></div>
+
       <div class="canvas-viewport" id="canvasViewport">
         <!-- Primary Media Frame -->
         <div class="media-frame-wrap" id="primaryWrap">
+          <div class="frame-role-badge hidden" id="primaryRoleBadge">YOU</div>
           <img id="freezeImg" alt="Freeze Frame" />
           <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
           <svg id="liveSvg" class="overlay-svg hidden" preserveAspectRatio="xMidYMid meet"></svg>
@@ -104,7 +107,7 @@
         <!-- Secondary Compare Media Frame -->
         <div class="media-frame-wrap hidden" id="compareWrap">
           <div class="compare-header-pill">
-            <span>Compare vs:</span>
+            <span>🏆 Comp:</span>
             <select id="compareSelect" class="mini-select"></select>
           </div>
           <img id="compareImg" alt="Comparison Freeze Frame" />

@@ -39,28 +39,47 @@ ENGINE_BIN = os.environ.get("GROOVED_ENGINE_BIN", os.path.join(PROJECT_ROOT, "en
 DATA_DIR = os.environ.get("GROOVED_DATA_DIR", os.path.join(PROJECT_ROOT, "data"))
 SWINGS_DIR = os.path.join(DATA_DIR, "swings")
 DB_JSON_PATH = os.path.join(DATA_DIR, "library.json")
+TOUR_COMPS_DIR = os.path.join(DATA_DIR, "tour_comps")
+TOUR_COMPS_JSON_PATH = os.path.join(DATA_DIR, "tour_comps.json")
 SAMPLE_VIDEOS_DIR = os.environ.get("GROOVED_SAMPLES_DIR", os.path.join(PROJECT_ROOT, "sample_videos"))
 FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
 
 os.makedirs(SWINGS_DIR, exist_ok=True)
+os.makedirs(TOUR_COMPS_DIR, exist_ok=True)
 _DB_LOCK = threading.Lock()
 
 
-def _load_db() -> Dict[str, Any]:
-    if os.path.exists(DB_JSON_PATH):
+def _load_json_file(path: str, default: Dict[str, Any]) -> Dict[str, Any]:
+    if os.path.exists(path):
         try:
-            with open(DB_JSON_PATH, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
-    return {"swings": [], "referenceByView": {"DTL": None, "FO": None}}
+    return default
+
+
+def _save_json_file(path: str, data: Dict[str, Any]) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _load_db() -> Dict[str, Any]:
+    return _load_json_file(DB_JSON_PATH, {"swings": [], "referenceByView": {"DTL": None, "FO": None}})
 
 
 def _save_db(db: Dict[str, Any]) -> None:
-    tmp = DB_JSON_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=2)
-    os.replace(tmp, DB_JSON_PATH)
+    _save_json_file(DB_JSON_PATH, db)
+
+
+def _load_tour_comps() -> Dict[str, Any]:
+    return _load_json_file(TOUR_COMPS_JSON_PATH, {"comps": []})
+
+
+def _save_tour_comps(data: Dict[str, Any]) -> None:
+    _save_json_file(TOUR_COMPS_JSON_PATH, data)
 
 
 def _sha256_file(path: str) -> str:
@@ -69,6 +88,71 @@ def _sha256_file(path: str) -> str:
         while chunk := f.read(1024 * 1024):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _run_vision_and_render(
+    src_video_path: str,
+    original_filename: str,
+    target_dir: str,
+    item_id: str,
+    media_prefix: str,
+    handedness: str = "RH",
+    forced_view: str = "AUTO",
+    reference_lookup: Optional[Any] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """Run Vision pose/shaft tracking, P1-P9 analysis, and 2x telestrator rendering into target_dir."""
+    frames_dir = os.path.join(target_dir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+
+    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    stored_video_name = f"video{ext}"
+    stored_video_path = os.path.join(target_dir, stored_video_name)
+    shutil.copy2(src_video_path, stored_video_path)
+
+    vision_json_path = os.path.join(target_dir, "vision.json")
+    cmd = [
+        ENGINE_BIN,
+        stored_video_path,
+        vision_json_path,
+        "--handedness",
+        handedness,
+        "--view",
+        forced_view,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not os.path.exists(vision_json_path):
+        shutil.rmtree(target_dir, ignore_errors=True)
+        raise RuntimeError(f"Vision engine failed: {proc.stderr or proc.stdout}")
+
+    with open(vision_json_path, "r", encoding="utf-8") as f:
+        vision_data = json.load(f)
+
+    ref_record = reference_lookup(vision_data["cameraView"]) if reference_lookup else None
+    analysis = analyze_swing(vision_data, reference_analysis=ref_record)
+    frame_files = render_annotated_freeze_frames(stored_video_path, vision_data, analysis, frames_dir)
+
+    for p_code, f_dict in frame_files.items():
+        if p_code in analysis["positions"]:
+            analysis["positions"][p_code]["rawUrl"] = f"{media_prefix}/{item_id}/frames/{f_dict['raw']}"
+            analysis["positions"][p_code]["annotatedUrl"] = f"{media_prefix}/{item_id}/frames/{f_dict['annotated']}"
+
+    live_track = [
+        {
+            "t": round(float(fr["timestamp"]), 4),
+            "grip": [round(float(fr["grip"]["x"]), 1), round(float(fr["grip"]["y"]), 1)],
+            "tip": [round(float(fr["shaft"]["tipX"]), 1), round(float(fr["shaft"]["tipY"]), 1)],
+            "joints": {
+                k: [round(float(v["x"]), 1), round(float(v["y"]), 1)]
+                for k, v in fr["joints"].items()
+                if v.get("confidence", 0) > 0.15
+            },
+        }
+        for fr in vision_data["frames"]
+    ]
+    with open(os.path.join(target_dir, "track.json"), "w", encoding="utf-8") as f:
+        json.dump(live_track, f)
+
+    return analysis, stored_video_name
 
 
 def process_video_into_library(
@@ -91,64 +175,23 @@ def process_video_into_library(
 
     swing_id = uuid.uuid4().hex[:10]
     swing_dir = os.path.join(SWINGS_DIR, swing_id)
-    frames_dir = os.path.join(swing_dir, "frames")
-    os.makedirs(frames_dir, exist_ok=True)
 
-    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
-    stored_video_name = f"video{ext}"
-    stored_video_path = os.path.join(swing_dir, stored_video_name)
-    shutil.copy2(src_video_path, stored_video_path)
+    def _find_ref(view: str) -> Optional[Dict[str, Any]]:
+        with _DB_LOCK:
+            cur_db = _load_db()
+            ref_id = cur_db.get("referenceByView", {}).get(view)
+            return next((s for s in cur_db["swings"] if s["id"] == ref_id), None)
 
-    vision_json_path = os.path.join(swing_dir, "vision.json")
-    cmd = [
-        ENGINE_BIN,
-        stored_video_path,
-        vision_json_path,
-        "--handedness",
-        handedness,
-        "--view",
-        forced_view,
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0 or not os.path.exists(vision_json_path):
-        shutil.rmtree(swing_dir, ignore_errors=True)
-        raise RuntimeError(f"Vision engine failed: {proc.stderr or proc.stdout}")
-
-    with open(vision_json_path, "r", encoding="utf-8") as f:
-        vision_data = json.load(f)
-
-    # Check if user has pinned a Reference Swing for this camera view
-    with _DB_LOCK:
-        db = _load_db()
-        view = vision_data["cameraView"]
-        ref_id = db.get("referenceByView", {}).get(view)
-        ref_record = next((s for s in db["swings"] if s["id"] == ref_id), None)
-
-    analysis = analyze_swing(vision_data, reference_analysis=ref_record)
-    frame_files = render_annotated_freeze_frames(stored_video_path, vision_data, analysis, frames_dir)
-
-    # Attach media URLs to each P1..P9 position
-    for p_code, f_dict in frame_files.items():
-        if p_code in analysis["positions"]:
-            analysis["positions"][p_code]["rawUrl"] = f"/media/{swing_id}/frames/{f_dict['raw']}"
-            analysis["positions"][p_code]["annotatedUrl"] = f"/media/{swing_id}/frames/{f_dict['annotated']}"
-
-    # Downsampled lightweight per-frame trajectory for live SVG video overlay scrubbing
-    live_track = [
-        {
-            "t": round(float(fr["timestamp"]), 4),
-            "grip": [round(float(fr["grip"]["x"]), 1), round(float(fr["grip"]["y"]), 1)],
-            "tip": [round(float(fr["shaft"]["tipX"]), 1), round(float(fr["shaft"]["tipY"]), 1)],
-            "joints": {
-                k: [round(float(v["x"]), 1), round(float(v["y"]), 1)]
-                for k, v in fr["joints"].items()
-                if v.get("confidence", 0) > 0.15
-            },
-        }
-        for fr in vision_data["frames"]
-    ]
-    with open(os.path.join(swing_dir, "track.json"), "w", encoding="utf-8") as f:
-        json.dump(live_track, f)
+    analysis, stored_video_name = _run_vision_and_render(
+        src_video_path,
+        original_filename,
+        swing_dir,
+        swing_id,
+        "/media",
+        handedness=handedness,
+        forced_view=forced_view,
+        reference_lookup=_find_ref,
+    )
 
     with _DB_LOCK:
         db = _load_db()
@@ -170,6 +213,60 @@ def process_video_into_library(
         db["swings"].append(record)
         _save_db(db)
         return record, False
+
+
+def process_tour_comp(
+    src_video_path: str,
+    player: str,
+    club: str = "Iron",
+    forced_view: str = "AUTO",
+    handedness: str = "RH",
+    comp_notes: str = "",
+) -> Dict[str, Any]:
+    """Analyze a Pro Tour reference video into data/tour_comps/ with full P1-P9 annotations."""
+    file_hash = _sha256_file(src_video_path)
+    with _DB_LOCK:
+        tc_db = _load_tour_comps()
+        for existing in tc_db["comps"]:
+            if existing.get("sha256") == file_hash:
+                return existing
+
+    comp_id = f"comp_{uuid.uuid4().hex[:8]}"
+    comp_dir = os.path.join(TOUR_COMPS_DIR, comp_id)
+    original_filename = os.path.basename(src_video_path)
+
+    analysis, stored_video_name = _run_vision_and_render(
+        src_video_path,
+        original_filename,
+        comp_dir,
+        comp_id,
+        "/tour-media",
+        handedness=handedness,
+        forced_view=forced_view,
+    )
+
+    view_label = "DTL" if analysis["cameraView"] == "DTL" else "Face-On"
+    record: Dict[str, Any] = {
+        "id": comp_id,
+        "isTourComp": True,
+        "player": player,
+        "club": club,
+        "title": f"{player} — {club} ({view_label})",
+        "compNotes": comp_notes,
+        "originalFilename": original_filename,
+        "sha256": file_hash,
+        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "videoUrl": f"/tour-media/{comp_id}/{stored_video_name}",
+        "trackUrl": f"/tour-media/{comp_id}/track.json",
+        "thumbnailUrl": analysis["positions"]["P7"].get("annotatedUrl")
+        or analysis["positions"]["P4"].get("annotatedUrl"),
+        **analysis,
+    }
+    with _DB_LOCK:
+        tc_db = _load_tour_comps()
+        tc_db["comps"].append(record)
+        _save_tour_comps(tc_db)
+    return record
 
 
 def reanalyze_existing_swing(
@@ -405,6 +502,12 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
             })
             return
 
+        if path == "/api/tour-comps":
+            with _DB_LOCK:
+                tc_db = _load_tour_comps()
+            self._send_json({"comps": tc_db.get("comps", [])})
+            return
+
         if path.startswith("/media/"):
             rel = path[len("/media/") :]
             safe_rel = os.path.normpath(rel)
@@ -412,6 +515,15 @@ class SwingRequestHandler(BaseHTTPRequestHandler):
                 self.send_error(HTTPStatus.FORBIDDEN)
                 return
             self._serve_file(os.path.join(SWINGS_DIR, safe_rel))
+            return
+
+        if path.startswith("/tour-media/"):
+            rel = path[len("/tour-media/") :]
+            safe_rel = os.path.normpath(rel)
+            if safe_rel.startswith(".."):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            self._serve_file(os.path.join(TOUR_COMPS_DIR, safe_rel))
             return
 
         # Serve Frontend SPA
