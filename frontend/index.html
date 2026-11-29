@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Grooved — Golf Swing Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">⛳</div>
+      <div>
+        <h1>Grooved</h1>
+        <div class="brand-sub">Apple Silicon Vision • P1–P9 Telestrator &amp; Tour Biomechanics</div>
+      </div>
+    </div>
+
+    <div class="mode-tabs">
+      <button class="mode-tab active" data-mode="freeze">📸 Freeze-Frame Telestrator</button>
+      <button class="mode-tab" data-mode="video">🎥 Slow-Mo Video + Live Arcs</button>
+      <button class="mode-tab" data-mode="compare">⚖️ Side-by-Side Compare</button>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="tool-btn" id="btnExportFrame" title="Save annotated PNG of current view">⬇ Save Marked Frame</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Sidebar: Batch Upload + Session Summary + Swing Library -->
+    <aside class="sidebar">
+      <div class="upload-zone" id="uploadZone">
+        <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mov,.mp4,.m4v" multiple class="hidden" />
+        <div class="upload-title">+ Drop OnForm Slow-Mo Videos</div>
+        <div class="upload-sub">Batch analyze .mov / .mp4 locally on Mac</div>
+        <div class="upload-controls" onclick="event.stopPropagation()">
+          <select id="uploadHandedness" class="mini-select" title="Golfer Handedness">
+            <option value="RH" selected>Right-Handed</option>
+            <option value="LH">Left-Handed</option>
+          </select>
+          <select id="uploadView" class="mini-select" title="Camera Angle">
+            <option value="AUTO" selected>Auto View (DTL/FO)</option>
+            <option value="DTL">Force DTL</option>
+            <option value="FO">Force Face-On</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="session-summary" id="sessionSummary"></div>
+
+      <div class="filter-bar">
+        <button class="filter-pill active" data-filter="ALL">All</button>
+        <button class="filter-pill" data-filter="DTL">DTL</button>
+        <button class="filter-pill" data-filter="FO">Face-On</button>
+      </div>
+
+      <div class="swing-list" id="swingList"></div>
+    </aside>
+
+    <!-- Center Stage: Telestrator Canvas, Freeze Frames, Slow-Mo Scrubber & P1-P9 Bar -->
+    <section class="stage">
+      <div class="telestrator-toolbar">
+        <div class="tool-group" id="overlayToggleGroup">
+          <button class="tool-btn active" id="btnToggleMarkup">✨ AI Overlays: ON</button>
+        </div>
+
+        <div class="tool-group" id="drawToolsGroup">
+          <button class="tool-btn active" data-tool="none" title="Navigate">🖱 View</button>
+          <button class="tool-btn" data-tool="line" title="Draw Plane / Alignment Line">📏 Line</button>
+          <button class="tool-btn" data-tool="arrow" title="Draw Swing Direction Arrow">↗ Arrow</button>
+          <button class="tool-btn" data-tool="circle" title="Draw Head / Hip Box Circle">⭕ Circle</button>
+          <button class="tool-btn" data-tool="angle" title="3-Click Protractor Angle Tool">📐 Angle</button>
+          <div class="color-dot active" data-color="#38bdf8" style="background:#38bdf8"></div>
+          <div class="color-dot" data-color="#fbbf24" style="background:#fbbf24"></div>
+          <div class="color-dot" data-color="#10b981" style="background:#10b981"></div>
+          <div class="color-dot" data-color="#f43f5e" style="background:#f43f5e"></div>
+          <button class="tool-btn" id="btnUndoDraw" title="Undo last drawing">↩</button>
+          <button class="tool-btn" id="btnClearDraw" title="Clear manual drawings">🗑</button>
+        </div>
+
+        <div class="tool-group hidden" id="speedGroup">
+          <button class="tool-btn" id="btnStepBack" title="Previous Frame (Left Arrow)">⏮ -1f</button>
+          <button class="tool-btn" id="btnPlayPause" title="Play / Pause (Space)">▶ Play</button>
+          <button class="tool-btn" id="btnStepFwd" title="Next Frame (Right Arrow)">+1f ⏭</button>
+          <select id="speedSelect" class="mini-select">
+            <option value="0.12">0.12× Ultra Slow</option>
+            <option value="0.25" selected>0.25× Slow-Mo</option>
+            <option value="0.5">0.50× Half</option>
+            <option value="1.0">1.00× Real</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="canvas-viewport" id="canvasViewport">
+        <!-- Primary Media Frame -->
+        <div class="media-frame-wrap" id="primaryWrap">
+          <img id="freezeImg" alt="Freeze Frame" />
+          <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
+          <svg id="liveSvg" class="overlay-svg hidden" preserveAspectRatio="xMidYMid meet"></svg>
+          <canvas id="drawCanvas" class="draw-canvas passthrough"></canvas>
+        </div>
+
+        <!-- Secondary Compare Media Frame -->
+        <div class="media-frame-wrap hidden" id="compareWrap">
+          <div class="compare-header-pill">
+            <span>Compare vs:</span>
+            <select id="compareSelect" class="mini-select"></select>
+          </div>
+          <img id="compareImg" alt="Comparison Freeze Frame" />
+        </div>
+      </div>
+
+      <div class="p-strip-container">
+        <div class="video-scrubber-bar hidden" id="videoScrubberBar">
+          <input type="range" id="videoSlider" min="0" max="1000" value="0" />
+          <div class="time-readout" id="timeReadout">0.00s • F0</div>
+        </div>
+        <div class="p-strip" id="pStrip"></div>
+      </div>
+    </section>
+
+    <!-- Right Panel: Overall Grade, Reference Pinning, Coaching Drills & Angle Gauges -->
+    <aside class="inspector" id="inspectorPanel"></aside>
+  </main>
+
+  <div id="loadingBanner" class="loading-banner hidden">Analyzing slow-motion swing on Apple Neural Engine...</div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

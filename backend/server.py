@@ -1,0 +1,577 @@
+"""
+Grooved — Local macOS Golf Swing Analyzer HTTP API & Media Server.
+Zero external Python web dependencies required (built on ThreadingHTTPServer + Pillow + SQLite/JSON).
+Supports HTTP Range streaming for frame-accurate slow-mo video scrubbing, batch video uploads,
+automatic SHA-256 deduplication, Tour corridor grading, and "My Best Swing" reference comparisons.
+"""
+
+from __future__ import annotations
+
+import email.parser
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+
+from analyzer import analyze_swing
+from telestrator import render_annotated_freeze_frames
+
+# Ensure Homebrew tools (ffmpeg, ffprobe) are on PATH when launched from macOS Dock / Finder (.app)
+for _extra_bin in ("/opt/homebrew/bin", "/usr/local/bin"):
+    if os.path.isdir(_extra_bin) and _extra_bin not in os.environ.get("PATH", ""):
+        os.environ["PATH"] = f"{_extra_bin}:{os.environ.get('PATH', '')}"
+
+PROJECT_ROOT = os.environ.get(
+    "GROOVED_RESOURCE_ROOT",
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+)
+ENGINE_BIN = os.environ.get("GROOVED_ENGINE_BIN", os.path.join(PROJECT_ROOT, "engine", "swing_vision"))
+DATA_DIR = os.environ.get("GROOVED_DATA_DIR", os.path.join(PROJECT_ROOT, "data"))
+SWINGS_DIR = os.path.join(DATA_DIR, "swings")
+DB_JSON_PATH = os.path.join(DATA_DIR, "library.json")
+SAMPLE_VIDEOS_DIR = os.environ.get("GROOVED_SAMPLES_DIR", os.path.join(PROJECT_ROOT, "sample_videos"))
+FRONTEND_DIR = os.path.join(PROJECT_ROOT, "frontend")
+
+os.makedirs(SWINGS_DIR, exist_ok=True)
+_DB_LOCK = threading.Lock()
+
+
+def _load_db() -> Dict[str, Any]:
+    if os.path.exists(DB_JSON_PATH):
+        try:
+            with open(DB_JSON_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {"swings": [], "referenceByView": {"DTL": None, "FO": None}}
+
+
+def _save_db(db: Dict[str, Any]) -> None:
+    tmp = DB_JSON_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(db, f, indent=2)
+    os.replace(tmp, DB_JSON_PATH)
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def process_video_into_library(
+    src_video_path: str,
+    original_filename: str,
+    handedness: str = "RH",
+    forced_view: str = "AUTO",
+    custom_title: Optional[str] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Runs Apple Silicon Vision + Shaft tracker, P1..P9 biomechanical grading, and 2x telestrator rendering.
+    Returns (swing_record, is_duplicate).
+    """
+    file_hash = _sha256_file(src_video_path)
+    with _DB_LOCK:
+        db = _load_db()
+        for existing in db["swings"]:
+            if existing.get("sha256") == file_hash:
+                return existing, True
+
+    swing_id = uuid.uuid4().hex[:10]
+    swing_dir = os.path.join(SWINGS_DIR, swing_id)
+    frames_dir = os.path.join(swing_dir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+
+    ext = os.path.splitext(original_filename)[1].lower() or ".mp4"
+    stored_video_name = f"video{ext}"
+    stored_video_path = os.path.join(swing_dir, stored_video_name)
+    shutil.copy2(src_video_path, stored_video_path)
+
+    vision_json_path = os.path.join(swing_dir, "vision.json")
+    cmd = [
+        ENGINE_BIN,
+        stored_video_path,
+        vision_json_path,
+        "--handedness",
+        handedness,
+        "--view",
+        forced_view,
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0 or not os.path.exists(vision_json_path):
+        shutil.rmtree(swing_dir, ignore_errors=True)
+        raise RuntimeError(f"Vision engine failed: {proc.stderr or proc.stdout}")
+
+    with open(vision_json_path, "r", encoding="utf-8") as f:
+        vision_data = json.load(f)
+
+    # Check if user has pinned a Reference Swing for this camera view
+    with _DB_LOCK:
+        db = _load_db()
+        view = vision_data["cameraView"]
+        ref_id = db.get("referenceByView", {}).get(view)
+        ref_record = next((s for s in db["swings"] if s["id"] == ref_id), None)
+
+    analysis = analyze_swing(vision_data, reference_analysis=ref_record)
+    frame_files = render_annotated_freeze_frames(stored_video_path, vision_data, analysis, frames_dir)
+
+    # Attach media URLs to each P1..P9 position
+    for p_code, f_dict in frame_files.items():
+        if p_code in analysis["positions"]:
+            analysis["positions"][p_code]["rawUrl"] = f"/media/{swing_id}/frames/{f_dict['raw']}"
+            analysis["positions"][p_code]["annotatedUrl"] = f"/media/{swing_id}/frames/{f_dict['annotated']}"
+
+    # Downsampled lightweight per-frame trajectory for live SVG video overlay scrubbing
+    live_track = [
+        {
+            "t": round(float(fr["timestamp"]), 4),
+            "grip": [round(float(fr["grip"]["x"]), 1), round(float(fr["grip"]["y"]), 1)],
+            "tip": [round(float(fr["shaft"]["tipX"]), 1), round(float(fr["shaft"]["tipY"]), 1)],
+            "joints": {
+                k: [round(float(v["x"]), 1), round(float(v["y"]), 1)]
+                for k, v in fr["joints"].items()
+                if v.get("confidence", 0) > 0.15
+            },
+        }
+        for fr in vision_data["frames"]
+    ]
+    with open(os.path.join(swing_dir, "track.json"), "w", encoding="utf-8") as f:
+        json.dump(live_track, f)
+
+    with _DB_LOCK:
+        db = _load_db()
+        view_count = sum(1 for s in db["swings"] if s["cameraView"] == analysis["cameraView"]) + 1
+        title = custom_title or f"{analysis['cameraView']} Swing #{view_count}"
+
+        record: Dict[str, Any] = {
+            "id": swing_id,
+            "title": title,
+            "originalFilename": original_filename,
+            "sha256": file_hash,
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "videoUrl": f"/media/{swing_id}/{stored_video_name}",
+            "trackUrl": f"/media/{swing_id}/track.json",
+            "thumbnailUrl": analysis["positions"]["P7"].get("annotatedUrl")
+            or analysis["positions"]["P4"].get("annotatedUrl"),
+            **analysis,
+        }
+        db["swings"].append(record)
+        _save_db(db)
+        return record, False
+
+
+def reanalyze_existing_swing(
+    swing_id: str,
+    handedness: Optional[str] = None,
+    forced_view: Optional[str] = None,
+    new_title: Optional[str] = None,
+) -> Dict[str, Any]:
+    swing_dir = os.path.join(SWINGS_DIR, swing_id)
+    vision_json_path = os.path.join(swing_dir, "vision.json")
+    if not os.path.exists(vision_json_path):
+        raise FileNotFoundError(f"Swing {swing_id} not found")
+
+    with _DB_LOCK:
+        db = _load_db()
+        idx = next((i for i, s in enumerate(db["swings"]) if s["id"] == swing_id), -1)
+        if idx < 0:
+            raise FileNotFoundError(f"Swing {swing_id} not in library")
+        cur = db["swings"][idx]
+
+    video_file = next(
+        (os.path.join(swing_dir, f) for f in os.listdir(swing_dir) if f.startswith("video.")),
+        None,
+    )
+    if not video_file:
+        raise FileNotFoundError("Stored video missing")
+
+    h_val = handedness or cur.get("handedness", "RH")
+    v_val = forced_view or cur.get("cameraView", "AUTO")
+
+    if handedness or forced_view:
+        cmd = [ENGINE_BIN, video_file, vision_json_path, "--handedness", h_val, "--view", v_val]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+
+    with open(vision_json_path, "r", encoding="utf-8") as f:
+        vision_data = json.load(f)
+
+    with _DB_LOCK:
+        db = _load_db()
+        ref_id = db.get("referenceByView", {}).get(vision_data["cameraView"])
+        ref_rec = next((s for s in db["swings"] if s["id"] == ref_id and s["id"] != swing_id), None)
+
+    analysis = analyze_swing(vision_data, reference_analysis=ref_rec)
+    frames_dir = os.path.join(swing_dir, "frames")
+    frame_files = render_annotated_freeze_frames(video_file, vision_data, analysis, frames_dir)
+    for p_code, f_dict in frame_files.items():
+        if p_code in analysis["positions"]:
+            analysis["positions"][p_code]["rawUrl"] = f"/media/{swing_id}/frames/{f_dict['raw']}"
+            analysis["positions"][p_code]["annotatedUrl"] = f"/media/{swing_id}/frames/{f_dict['annotated']}"
+
+    with _DB_LOCK:
+        db = _load_db()
+        idx = next((i for i, s in enumerate(db["swings"]) if s["id"] == swing_id), -1)
+        updated = {
+            **db["swings"][idx],
+            **analysis,
+            "title": new_title or db["swings"][idx]["title"],
+            "thumbnailUrl": analysis["positions"]["P7"].get("annotatedUrl"),
+        }
+        db["swings"][idx] = updated
+        _save_db(db)
+        return updated
+
+
+def refresh_all_reference_comparisons() -> Dict[str, Any]:
+    """Recomputes referenceComparison across all swings whenever the pinned reference swing changes."""
+    with _DB_LOCK:
+        db = _load_db()
+        ref_by_view = db.get("referenceByView", {"DTL": None, "FO": None})
+        swings_by_id = {s["id"]: s for s in db["swings"]}
+
+        for i, s in enumerate(db["swings"]):
+            swing_dir = os.path.join(SWINGS_DIR, s["id"])
+            vpath = os.path.join(swing_dir, "vision.json")
+            if not os.path.exists(vpath):
+                continue
+            with open(vpath, "r", encoding="utf-8") as vf:
+                vision_data = json.load(vf)
+            ref_id = ref_by_view.get(s["cameraView"])
+            ref_rec = swings_by_id.get(ref_id) if (ref_id and ref_id != s["id"]) else None
+            recomputed = analyze_swing(vision_data, reference_analysis=ref_rec)
+            s["referenceComparison"] = recomputed["referenceComparison"]
+            db["swings"][i] = s
+
+        _save_db(db)
+        return db
+
+
+def compute_collection_summary(db: Dict[str, Any]) -> Dict[str, Any]:
+    swings = db.get("swings", [])
+    if not swings:
+        return {"count": 0}
+
+    avg_score = round(sum(s["overallScore"] for s in swings) / len(swings), 1)
+    best_swing = max(swings, key=lambda s: s["overallScore"])
+    dtl_swings = [s for s in swings if s["cameraView"] == "DTL"]
+    fo_swings = [s for s in swings if s["cameraView"] == "FO"]
+
+    # Aggregate recurring faults across the batch
+    fault_counts: Dict[str, Dict[str, Any]] = {}
+    for s in swings:
+        for flt in s.get("faults", []):
+            if flt["severity"] == "positive":
+                continue
+            key = flt["title"]
+            if key not in fault_counts:
+                fault_counts[key] = {
+                    "title": key,
+                    "count": 0,
+                    "severity": flt["severity"],
+                    "drill": flt["drill"],
+                    "positions": flt["positions"],
+                    "cameraView": s["cameraView"],
+                }
+            fault_counts[key]["count"] += 1
+
+    recurring = sorted(fault_counts.values(), key=lambda x: (-x["count"], x["severity"]))
+    avg_tempo = round(sum(s["tempo"]["ratio"] for s in swings) / len(swings), 2)
+
+    return {
+        "count": len(swings),
+        "dtlCount": len(dtl_swings),
+        "foCount": len(fo_swings),
+        "averageScore": avg_score,
+        "bestSwingId": best_swing["id"],
+        "bestSwingTitle": best_swing["title"],
+        "bestSwingScore": best_swing["overallScore"],
+        "averageTempoRatio": avg_tempo,
+        "recurringPriorities": recurring[:4],
+    }
+
+
+def _parse_multipart(content_type: str, body: bytes) -> Tuple[Dict[str, str], List[Tuple[str, bytes]]]:
+    """Parses multipart/form-data request payload using Python's standard email.parser."""
+    header_bytes = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    msg = email.parser.BytesParser().parsebytes(header_bytes + body)
+    fields: Dict[str, str] = {}
+    files: List[Tuple[str, bytes]] = []
+    if msg.is_multipart():
+        for part in msg.iter_parts():
+            disp = part.get("Content-Disposition", "")
+            if not disp:
+                continue
+            name_m = re.search(r'name="([^"]+)"', disp)
+            fn_m = re.search(r'filename="([^"]*)"', disp)
+            payload = part.get_payload(decode=True) or b""
+            if fn_m and fn_m.group(1):
+                files.append((os.path.basename(fn_m.group(1)), payload))
+            elif name_m:
+                fields[name_m.group(1)] = payload.decode("utf-8", errors="replace")
+    return fields, files
+
+
+class SwingRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return  # Keep console tidy
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _serve_file(self, file_path: str) -> None:
+        if not os.path.isfile(file_path):
+            self.send_error(HTTPStatus.NOT_FOUND, "File not found")
+            return
+        ctype, _ = mimetypes.guess_type(file_path)
+        ctype = ctype or "application/octet-stream"
+        file_size = os.path.getsize(file_path)
+        range_header = self.headers.get("Range")
+
+        if range_header:
+            m = re.match(r"bytes=(\d*)-(\d*)", range_header)
+            if m:
+                start = int(m.group(1)) if m.group(1) else 0
+                end = int(m.group(2)) if m.group(2) else file_size - 1
+                end = min(end, file_size - 1)
+                if start <= end < file_size:
+                    length = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.end_headers()
+                    with open(file_path, "rb") as f:
+                        f.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = f.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                    return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(file_size))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        with open(file_path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Range")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/api/swings":
+            with _DB_LOCK:
+                db = _load_db()
+            summary = compute_collection_summary(db)
+            self._send_json({
+                "swings": db["swings"],
+                "referenceByView": db.get("referenceByView", {"DTL": None, "FO": None}),
+                "summary": summary,
+            })
+            return
+
+        if path.startswith("/media/"):
+            rel = path[len("/media/") :]
+            safe_rel = os.path.normpath(rel)
+            if safe_rel.startswith(".."):
+                self.send_error(HTTPStatus.FORBIDDEN)
+                return
+            self._serve_file(os.path.join(SWINGS_DIR, safe_rel))
+            return
+
+        # Serve Frontend SPA
+        if path == "/" or path == "/index.html":
+            self._serve_file(os.path.join(FRONTEND_DIR, "index.html"))
+            return
+
+        cand = os.path.normpath(os.path.join(FRONTEND_DIR, path.lstrip("/")))
+        if cand.startswith(FRONTEND_DIR) and os.path.isfile(cand):
+            self._serve_file(cand)
+            return
+
+        self._serve_file(os.path.join(FRONTEND_DIR, "index.html"))
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b""
+
+        try:
+            if path == "/api/swings/upload":
+                ctype = self.headers.get("Content-Type", "")
+                fields, files = _parse_multipart(ctype, body)
+                handed = fields.get("handedness", "RH").upper()
+                view = fields.get("view", "AUTO").upper()
+                added = []
+                duplicates = []
+                tmp_dir = os.path.join(DATA_DIR, "tmp_uploads")
+                os.makedirs(tmp_dir, exist_ok=True)
+
+                for fname, payload in files:
+                    tmp_path = os.path.join(tmp_dir, f"{uuid.uuid4().hex}_{fname}")
+                    with open(tmp_path, "wb") as tf:
+                        tf.write(payload)
+                    try:
+                        rec, is_dup = process_video_into_library(tmp_path, fname, handedness=handed, forced_view=view)
+                        if is_dup:
+                            duplicates.append(rec["id"])
+                        else:
+                            added.append(rec)
+                    finally:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+
+                with _DB_LOCK:
+                    db = _load_db()
+                self._send_json({
+                    "added": added,
+                    "duplicates": duplicates,
+                    "swings": db["swings"],
+                    "referenceByView": db["referenceByView"],
+                    "summary": compute_collection_summary(db),
+                })
+                return
+
+            if path == "/api/swings/set-reference":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                view = payload.get("view")
+                swing_id = payload.get("swingId")  # None clears reference
+                with _DB_LOCK:
+                    db = _load_db()
+                    if "referenceByView" not in db:
+                        db["referenceByView"] = {"DTL": None, "FO": None}
+                    if view in ("DTL", "FO"):
+                        db["referenceByView"][view] = swing_id
+                    _save_db(db)
+                db = refresh_all_reference_comparisons()
+                self._send_json({
+                    "swings": db["swings"],
+                    "referenceByView": db["referenceByView"],
+                    "summary": compute_collection_summary(db),
+                })
+                return
+
+            m_re = re.match(r"^/api/swings/([a-zA-Z0-9_-]+)/reanalyze$", path)
+            if m_re:
+                sid = m_re.group(1)
+                payload = json.loads(body.decode("utf-8") or "{}")
+                updated = reanalyze_existing_swing(
+                    sid,
+                    handedness=payload.get("handedness"),
+                    forced_view=payload.get("view"),
+                    new_title=payload.get("title"),
+                )
+                with _DB_LOCK:
+                    db = _load_db()
+                self._send_json({
+                    "swing": updated,
+                    "swings": db["swings"],
+                    "referenceByView": db["referenceByView"],
+                    "summary": compute_collection_summary(db),
+                })
+                return
+
+            self.send_error(HTTPStatus.NOT_FOUND, "Unknown endpoint")
+        except Exception as exc:
+            self._send_json({"error": str(exc)}, status=500)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        m = re.match(r"^/api/swings/([a-zA-Z0-9_-]+)$", parsed.path)
+        if not m:
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        sid = m.group(1)
+        with _DB_LOCK:
+            db = _load_db()
+            db["swings"] = [s for s in db["swings"] if s["id"] != sid]
+            for v in ("DTL", "FO"):
+                if db.get("referenceByView", {}).get(v) == sid:
+                    db["referenceByView"][v] = None
+            _save_db(db)
+        shutil.rmtree(os.path.join(SWINGS_DIR, sid), ignore_errors=True)
+        db = refresh_all_reference_comparisons()
+        self._send_json({
+            "swings": db["swings"],
+            "referenceByView": db["referenceByView"],
+            "summary": compute_collection_summary(db),
+        })
+
+
+def ingest_sample_videos_if_empty() -> None:
+    db = _load_db()
+    if db["swings"] or not os.path.isdir(SAMPLE_VIDEOS_DIR):
+        return
+    files = sorted(
+        f for f in os.listdir(SAMPLE_VIDEOS_DIR) if f.lower().endswith((".mp4", ".mov", ".m4v"))
+    )
+    if not files:
+        return
+    print(f"[Grooved] Auto-analyzing {len(files)} videos in sample_videos/...")
+    for fname in files:
+        fpath = os.path.join(SAMPLE_VIDEOS_DIR, fname)
+        try:
+            rec, is_dup = process_video_into_library(fpath, fname, handedness="RH", forced_view="AUTO")
+            if is_dup:
+                print(f"  - Skipped duplicate clip: {fname} (matches {rec['title']})")
+            else:
+                print(f"  + Analyzed {rec['title']} ({rec['cameraView']}): Grade {rec['overallGrade']} ({rec['overallScore']})")
+        except Exception as e:
+            print(f"  ! Error processing {fname}: {e}")
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Grooved Local macOS Golf Analyzer")
+    parser.add_argument("--port", type=int, default=8420)
+    parser.add_argument("--ingest-only", action="store_true")
+    args = parser.parse_args()
+
+    ingest_sample_videos_if_empty()
+    if args.ingest_only:
+        raise SystemExit(0)
+
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), SwingRequestHandler)
+    print(f"\n⛳ Grooved Golf Analyzer running locally at http://127.0.0.1:{args.port}\n", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+        server.server_close()

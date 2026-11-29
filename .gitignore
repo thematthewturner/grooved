@@ -1,0 +1,15 @@
+# Local user swing data & sample videos
+data/
+sample_videos/*.mp4
+sample_videos/*.mov
+sample_videos/*.m4v
+
+# Compiled binaries & macOS app bundle (rebuilt via ./build_app.sh)
+Grooved.app/
+engine/swing_vision
+
+# Python / macOS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store
+.git.nosync/
