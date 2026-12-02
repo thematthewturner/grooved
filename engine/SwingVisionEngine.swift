@@ -141,16 +141,23 @@ func extractAudioEnvelope(asset: AVAsset, frameTimestamps: [Double], fps: Double
     var highFreqEnergyPerFrame = [Double](repeating: 0.0, count: frameTimestamps.count)
     var sampleIdx = 0
     var prevSample: Double = 0.0
+    var baseAudioPts: Double? = nil
 
     while reader.status == .reading, let sbuf = output.copyNextSampleBuffer() {
+        let sbufPts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sbuf))
+        if baseAudioPts == nil && sbufPts.isFinite {
+            baseAudioPts = sbufPts
+        }
         guard let block = CMSampleBufferGetDataBuffer(sbuf) else { continue }
         var length = 0
         var dataPtr: UnsafeMutablePointer<Int8>?
         if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
            let ptr = dataPtr {
             let totalInt16 = length / 2
+            let bufStartT = sbufPts.isFinite ? sbufPts : ((baseAudioPts ?? 0.0) + Double(sampleIdx) / sampleRate)
             ptr.withMemoryRebound(to: Int16.self, capacity: totalInt16) { i16Ptr in
                 var i = 0
+                var localSample = 0
                 while i + channels <= totalInt16 {
                     var mono: Double = 0
                     for c in 0..<channels {
@@ -160,14 +167,15 @@ func extractAudioEnvelope(asset: AVAsset, frameTimestamps: [Double], fps: Double
                     // First-difference high-pass emphasizes sharp impact "crack/thwack" over low wind noise
                     let diff = mono - prevSample
                     prevSample = mono
-                    // Subtract ~6ms acoustic propagation + AAC encoder priming so frame index hits exact ball contact
-                    let t = max(0.0, Double(sampleIdx) / sampleRate - 0.008)
+                    // Subtract ~8ms acoustic propagation + AAC encoder priming
+                    let t = max(0.0, bufStartT + Double(localSample) / sampleRate - 0.008)
                     let fIdx = clamp(Int(floor(t * fps)), 0, frameTimestamps.count - 1)
                     let e = diff * diff
                     if e > highFreqEnergyPerFrame[fIdx] {
                         highFreqEnergyPerFrame[fIdx] = e
                     }
                     sampleIdx += 1
+                    localSample += 1
                     i += channels
                 }
             }
@@ -420,6 +428,12 @@ let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 let shiftTransform = prefTransform.concatenating(
     CGAffineTransform(translationX: -transformedRect.origin.x, y: -transformedRect.origin.y)
 )
+// AVAssetTrack.preferredTransform is defined in top-left (Y-down) coordinates, whereas
+// CIImage uses bottom-left (Y-up) coordinates. Conjugate by vertical flips so ±90°/180°
+// rotations and mirrors produce the exact upright frame shown by AVPlayer and ffmpeg.
+let ciTransform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: naturalSize.height)
+    .concatenating(shiftTransform)
+    .concatenating(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: CGFloat(fullH)))
 
 let gw = fullW / 2
 let gh = fullH / 2
@@ -431,7 +445,7 @@ while reader.status == .reading, let sbuf = trackOutput.copyNextSampleBuffer() {
     let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sbuf))
     var ciImg = CIImage(cvPixelBuffer: pb)
     if !prefTransform.isIdentity {
-        ciImg = ciImg.transformed(by: shiftTransform)
+        ciImg = ciImg.transformed(by: ciTransform)
     }
     let rect = CGRect(x: 0, y: 0, width: fullW, height: fullH)
     if let cgImg = ciContext.createCGImage(ciImg, from: rect) {
@@ -454,9 +468,9 @@ if rawFrames.count > 1 {
     actualFPS = nominalFPS
 }
 
-// 1. Audio transient impact detection
+// 1. Audio transient impact detection (refined kinematically after pose pass so range neighbors cannot hijack it)
 let timestamps = rawFrames.map { $0.timestamp }
-let audioImpact = extractAudioEnvelope(asset: asset, frameTimestamps: timestamps, fps: actualFPS)
+var audioImpact = extractAudioEnvelope(asset: asset, frameTimestamps: timestamps, fps: actualFPS)
 
 // 2. Coarse pass on sample frames to determine generous Golfer + Club Swing ROI
 var sampleIndices: [Int] = []
@@ -645,7 +659,90 @@ let setupGripY = medianOf((0..<setupEnd).map { grips[$0].y }, defaultVal: Double
 let setupLAx = medianOf(setupAnkleLeftX, defaultVal: setupGripX)
 let setupRAx = medianOf(setupAnkleRightX, defaultVal: setupGripX)
 
-// 6. Detect Golf Ball at Address using (preMedian - postMedian) + compact bright spot near ground!
+// 5b. Kinematic (Top -> Impact) estimate used both to filter out-of-window neighbor audio clacks
+//     and to anchor Viterbi shaft tracking on visual impact (immune to Bluetooth/OnForm audio lag).
+let nFramesAll = rawFrames.count
+let minDownFr = max(3, Int((0.15 * actualFPS).rounded()))
+let maxDownFr = max(10, Int((0.55 * actualFPS).rounded()))
+var kinTopIdx = max(2, nFramesAll / 3)
+var kinImpactIdx = max(kinTopIdx + minDownFr, nFramesAll / 2)
+var bestKinScore = -1e18
+
+let impLo = max(minDownFr + 2, Int(Double(nFramesAll) * 0.18))
+let impHi = min(nFramesAll - 3, Int(Double(nFramesAll) * 0.90))
+if impLo <= impHi {
+    for idx in impLo...impHi {
+        let topLo = max(1, idx - maxDownFr)
+        let topHi = max(1, idx - minDownFr)
+        guard topLo <= topHi else { continue }
+        // Find highest hands (smallest y) in the prior backswing window
+        var bestPriorIdx = topLo
+        var minPriorY = grips[topLo].y
+        for j in topLo...topHi {
+            if grips[j].y < minPriorY {
+                minPriorY = grips[j].y
+                bestPriorIdx = j
+            }
+        }
+        let rise = setupGripY - minPriorY
+        let drop = grips[idx].y - minPriorY
+        guard rise > torsoLegH * 0.22 && drop > rise * 0.45 else { continue }
+        // At true impact, hands reach their lowest point (local max y) of the downswing arc
+        let nextY = grips[min(nFramesAll - 1, idx + 1)].y
+        let prevY = grips[max(0, idx - 1)].y
+        let bottomBonus = (grips[idx].y >= prevY && grips[idx].y >= nextY) ? 55.0 : 0.0
+        let riseAfter = max(0.0, grips[idx].y - grips[min(nFramesAll - 1, idx + max(1, Int((0.08 * actualFPS).rounded())))].y)
+        let speedNow = hypot(grips[idx].x - grips[max(0, idx - 1)].x, grips[idx].y - prevY) * actualFPS
+        let nearSetup = -abs(grips[idx].y - setupGripY) * 1.1 - abs(grips[idx].x - setupGripX) * (detectedView == "FO" ? 0.85 : 0.45)
+        let score = drop * 1.9 + min(riseAfter, torsoLegH * 0.45) * 1.2 + bottomBonus + min(speedNow, 4000.0) * 0.03 + nearSetup
+        if score > bestKinScore {
+            bestKinScore = score
+            kinTopIdx = bestPriorIdx
+            kinImpactIdx = idx
+        }
+    }
+}
+
+// Re-select audioImpact.frameIndex inside the kinematically valid impact window [-0.07s .. +0.18s]
+// so off-camera range neighbors hitting mid-backswing (or before address) never hijack impact!
+if audioImpact.hasAudio && !audioImpact.envelopePerFrame.isEmpty {
+    let envSq = audioImpact.envelopePerFrame.map { $0 * $0 }
+    let sortedE = envSq.sorted()
+    let medE = max(sortedE[sortedE.count / 2], 1e-9)
+    let winLo = clamp(kinImpactIdx - max(2, Int((0.07 * actualFPS).rounded())), 0, nFramesAll - 1)
+    let winHi = clamp(kinImpactIdx + max(5, Int((0.18 * actualFPS).rounded())), 0, nFramesAll - 1)
+    var bestWinIdx = winLo
+    var bestWinVal = -1.0
+    if winLo <= winHi {
+        for idx in winLo...winHi {
+            if envSq[idx] > bestWinVal {
+                bestWinVal = envSq[idx]
+                bestWinIdx = idx
+            }
+        }
+    }
+    let winRatio = bestWinVal / medE
+    if bestWinVal > 1e-6 && winRatio >= 8.0 {
+        audioImpact = AudioImpactInfo(
+            hasAudio: true,
+            frameIndex: bestWinIdx,
+            timestamp: timestamps[bestWinIdx],
+            peakRatio: winRatio,
+            envelopePerFrame: audioImpact.envelopePerFrame
+        )
+    } else {
+        // No audio transient aligns with the actual swing; mark unreliable so analyzer uses kinematics
+        audioImpact = AudioImpactInfo(
+            hasAudio: false,
+            frameIndex: kinImpactIdx,
+            timestamp: timestamps[kinImpactIdx],
+            peakRatio: winRatio,
+            envelopePerFrame: audioImpact.envelopePerFrame
+        )
+    }
+}
+
+// 6. Detect Golf Ball at Address using (preMedian - postMedian) + 2D compact bright spot!
 // In half-res coordinates:
 let hGripX = setupGripX * 0.5
 let hGripY = setupGripY * 0.5
@@ -654,24 +751,29 @@ let hScale = torsoLegH * 0.5
 
 let searchXMin: Int
 let searchXMax: Int
-let searchYMin = clamp(Int((hGroundY - hScale * 0.16).rounded()), 8, gh - 9)
-let searchYMax = clamp(Int((hGroundY + hScale * 0.16).rounded()), 9, gh - 8)
+let searchYMin: Int
+let searchYMax: Int
 
 if detectedView == "DTL" {
+    searchYMin = clamp(Int((hGroundY - hScale * 0.16).rounded()), 10, gh - 11)
+    searchYMax = clamp(Int((hGroundY + hScale * 0.18).rounded()), 11, gh - 10)
     if handedness == "RH" {
         // Golfer stands left of ball, facing right; ball is to the right (+x) of grip
-        searchXMin = clamp(Int((hGripX + hScale * 0.08).rounded()), 8, gw - 9)
-        searchXMax = clamp(Int((hGripX + hScale * 0.72).rounded()), 9, gw - 8)
+        searchXMin = clamp(Int((hGripX + hScale * 0.08).rounded()), 10, gw - 11)
+        searchXMax = clamp(Int((hGripX + hScale * 0.72).rounded()), 11, gw - 10)
     } else {
-        searchXMin = clamp(Int((hGripX - hScale * 0.72).rounded()), 8, gw - 9)
-        searchXMax = clamp(Int((hGripX - hScale * 0.08).rounded()), 9, gw - 8)
+        searchXMin = clamp(Int((hGripX - hScale * 0.72).rounded()), 10, gw - 11)
+        searchXMax = clamp(Int((hGripX - hScale * 0.08).rounded()), 11, gw - 10)
     }
 } else {
-    // Face-On: ball is near horizontal range between feet, near ground level
+    // Face-On: ball sits closer to camera than golfer's feet, so in perspective it is AT or BELOW footGroundY
+    // (never 50-80px above ankles where white range bay-divider blocks lie!).
     let minFoot = min(setupLAx, setupRAx) * 0.5
     let maxFoot = max(setupLAx, setupRAx) * 0.5
-    searchXMin = clamp(Int((minFoot - hScale * 0.15).rounded()), 8, gw - 9)
-    searchXMax = clamp(Int((maxFoot + hScale * 0.15).rounded()), 9, gw - 8)
+    searchXMin = clamp(Int((minFoot - hScale * 0.15).rounded()), 10, gw - 11)
+    searchXMax = clamp(Int((maxFoot + hScale * 0.28).rounded()), 11, gw - 10)
+    searchYMin = clamp(Int((hGroundY - hScale * 0.04).rounded()), 10, gh - 11)
+    searchYMax = clamp(Int((hGroundY + hScale * 0.65).rounded()), 11, gh - 10)
 }
 
 var bestBallScore = -1.0
@@ -679,6 +781,8 @@ var bestBallHX = Int(hGripX)
 var bestBallHY = Int(hGroundY)
 
 if searchXMin < searchXMax && searchYMin < searchYMax {
+    // Check both small (r=5, distant/DTL) and medium (r=9, close/FO teed ball) surround rings
+    let ringRadii: [Int] = detectedView == "FO" ? [9, 6] : [5, 7]
     for y in searchYMin...searchYMax {
         for x in searchXMin...searchXMax {
             // Exclude pixels right on the ankles/shoes
@@ -695,7 +799,7 @@ if searchXMin < searchXMax && searchYMin < searchYMax {
                 if planeDeg < 38.0 || planeDeg > 65.0 { continue }
             }
 
-            // Center 3x3 average in preMedian vs postMedian and vs surround ring (r=5)
+            // Center 3x3 average in preMedian vs postMedian
             var preCenter = 0.0
             var postCenter = 0.0
             for dy in -1...1 {
@@ -709,27 +813,46 @@ if searchXMin < searchXMax && searchYMin < searchYMax {
             postCenter /= 9.0
 
             let disappearedDiff = preCenter - postCenter
-            guard disappearedDiff > 12.0 && preCenter > 95.0 else { continue }
+            let minDisappear = detectedView == "FO" ? 18.0 : 12.0
+            let minBright = detectedView == "FO" ? 120.0 : 95.0
+            guard disappearedDiff > minDisappear && preCenter > minBright else { continue }
 
-            // Compactness check: ring at radius 5 in preMedian should be darker than ball center
-            var ringSum = 0.0
-            let ringOffsets = [(-5, 0), (5, 0), (0, -5), (0, 5), (-4, -4), (4, -4), (-4, 4), (4, 4)]
-            for (ox, oy) in ringOffsets {
-                ringSum += Double(preMedian[(y + oy) * gw + (x + ox)])
+            // 2D compactness check: BOTH horizontal and vertical neighbors must be darker than the ball
+            // (immediately rejects horizontal white range bay-divider beams, ropes, and vertical posts!).
+            var bestLocalContrast = -1e9
+            var bestRingChange = 1e9
+            for r in ringRadii {
+                if x - r < 0 || x + r >= gw || y - r < 0 || y + r >= gh { continue }
+                let d = Int((Double(r) * 0.72).rounded())
+                let pts = [(-r, 0), (r, 0), (0, -r), (0, r), (-d, -d), (d, -d), (-d, d), (d, d)]
+                var rPre = 0.0
+                var rPost = 0.0
+                var darkerCount = 0
+                for (ox, oy) in pts {
+                    let pv = Double(preMedian[(y + oy) * gw + (x + ox)])
+                    rPre += pv
+                    rPost += Double(postMedian[(y + oy) * gw + (x + ox)])
+                    if preCenter - pv > 8.0 { darkerCount += 1 }
+                }
+                let hPre = 0.5 * (Double(preMedian[y * gw + (x - r)]) + Double(preMedian[y * gw + (x + r)]))
+                let vPre = 0.5 * (Double(preMedian[(y - r) * gw + x]) + Double(preMedian[(y + r) * gw + x]))
+                let horizContrast = preCenter - hPre
+                let vertContrast = preCenter - vPre
+                // Must be compact in BOTH axes (not an elongated white bar)
+                guard horizContrast > 8.0 && vertContrast > 8.0 && darkerCount >= 6 else { continue }
+                let ringAvg = rPre / 8.0
+                let ringPostAvg = rPost / 8.0
+                let lc = preCenter - ringAvg
+                if lc > bestLocalContrast {
+                    bestLocalContrast = lc
+                    bestRingChange = abs(ringAvg - ringPostAvg)
+                }
             }
-            let ringAvg = ringSum / Double(ringOffsets.count)
-            let localContrast = preCenter - ringAvg
-            guard localContrast > 10.0 else { continue }
+            guard bestLocalContrast > 10.0 else { continue }
 
-            // Also ensure ring didn't change hugely between pre and post (so it's not a moving body shadow)
-            var ringPostSum = 0.0
-            for (ox, oy) in ringOffsets {
-                ringPostSum += Double(postMedian[(y + oy) * gw + (x + ox)])
-            }
-            let ringPostAvg = ringPostSum / Double(ringOffsets.count)
-            let ringChange = abs(ringAvg - ringPostAvg)
-
-            let score = disappearedDiff * 1.4 + localContrast * 1.2 - ringChange * 0.9
+            // Mild preference in FO for balls cleanly below footGroundY (foreground perspective)
+            let foPosBonus = (detectedView == "FO" && Double(y) >= hGroundY) ? 8.0 : 0.0
+            let score = disappearedDiff * 1.4 + bestLocalContrast * 1.25 - bestRingChange * 0.95 + foPosBonus
             if score > bestBallScore {
                 bestBallScore = score
                 bestBallHX = x
@@ -740,7 +863,7 @@ if searchXMin < searchXMax && searchYMin < searchYMax {
 }
 
 let ballInfo: BallInfo
-if bestBallScore > 22.0 {
+if bestBallScore > 24.0 {
     ballInfo = BallInfo(
         x: Double(bestBallHX) * 2.0 + 1.0,
         y: Double(bestBallHY) * 2.0 + 1.0,
@@ -751,13 +874,14 @@ if bestBallScore > 22.0 {
     // Fallback geometric estimate from setup posture
     let estX = detectedView == "DTL"
         ? setupGripX + (handedness == "RH" ? torsoLegH * 0.34 : -torsoLegH * 0.34)
-        : setupGripX + (handedness == "RH" ? torsoLegH * 0.04 : -torsoLegH * 0.04)
-    let estY = footGroundY + torsoLegH * 0.02
+        : setupGripX + (handedness == "RH" ? torsoLegH * 0.06 : -torsoLegH * 0.06)
+    let estY = detectedView == "FO" ? footGroundY + torsoLegH * 0.20 : footGroundY + torsoLegH * 0.02
     ballInfo = BallInfo(x: estX, y: estY, radiusPx: max(5.0, torsoLegH * 0.014), confidence: 0.25)
 }
 
-// Reference shaft length at setup (from grip to ball)
-let setupShaftLenFull = clamp(hypot(ballInfo.x - setupGripX, ballInfo.y - setupGripY), torsoLegH * 0.38, torsoLegH * 0.78)
+// Reference shaft length at setup (from grip to ball) — FO driver perspective can exceed 0.78*torsoLegH
+let maxShaftFrac = detectedView == "FO" ? 1.18 : 0.82
+let setupShaftLenFull = clamp(hypot(ballInfo.x - setupGripX, ballInfo.y - setupGripY), torsoLegH * 0.38, torsoLegH * maxShaftFrac)
 let setupShaftAngleDeg = atan2(ballInfo.y - setupGripY, ballInfo.x - setupGripX) * 180.0 / .pi
 
 // 7. Per-Frame Radial Thin-Shaft Ridge + Motion Detector (360 degrees in 2-deg bins = 180 angles)
@@ -949,11 +1073,17 @@ for b in 0..<numBins {
     dp[0][b] = rayScoreGrid[0][b] + prior0
 }
 
+// Target horizontal direction in FO (+1 for RH golfer swinging left->right, -1 for LH)
+let foTargetDir: Double = (setupLAx >= setupRAx) ? 1.0 : -1.0
+
 for t in 1..<nFrames {
-    // Allow larger angular jump per frame during high-speed downswing near impact
-    let nearImpact = audioImpact.hasAudio && abs(t - audioImpact.frameIndex) <= 3
-    let maxStepDeg = nearImpact ? 96.0 : (actualFPS >= 90.0 ? 34.0 : 72.0)
-    let stepPenalty = nearImpact ? 0.045 : 0.095
+    // Anchor downswing fast-sweep and impact prior on VISUAL/kinematic impact (immune to audio latency!)
+    let inDownswing = (t >= kinTopIdx + 1 && t <= kinImpactIdx + 3)
+    let maxStepDeg = inDownswing
+        ? (actualFPS >= 90.0 ? 52.0 : 126.0)
+        : (actualFPS >= 90.0 ? 34.0 : 72.0)
+    let stepPenalty = inDownswing ? 0.030 : 0.090
+    let quadPenalty = inDownswing ? 0.00035 : 0.0012
 
     for b in 0..<numBins {
         let angB = binAnglesDeg[b]
@@ -961,9 +1091,19 @@ for t in 1..<nFrames {
         var bestPrevIdx = b
 
         for pb in 0..<numBins {
-            let diff = abs(angleDiffDeg(angB, binAnglesDeg[pb]))
+            let signedDiff = angleDiffDeg(angB, binAnglesDeg[pb])
+            let diff = abs(signedDiff)
             if diff > maxStepDeg { continue }
-            let trans = -stepPenalty * diff - 0.0012 * diff * diff
+            var trans = -stepPenalty * diff - quadPenalty * diff * diff
+            // In Face-On downswing, RH club unwinds counter-clockwise (signedDiff < 0, foTargetDir=+1),
+            // LH club unwinds clockwise (signedDiff > 0, foTargetDir=-1). Strongly penalize wrong-way
+            // shortcuts through the golfer's torso/groin!
+            if detectedView == "FO" && inDownswing {
+                let wrongWay = signedDiff * foTargetDir
+                if wrongWay > 14.0 {
+                    trans -= (wrongWay - 14.0) * 0.65
+                }
+            }
             let cand = dp[t - 1][pb] + trans
             if cand > bestPrevVal {
                 bestPrevVal = cand
@@ -972,13 +1112,23 @@ for t in 1..<nFrames {
         }
 
         var obsBonus = rayScoreGrid[t][b]
-        // At acoustic impact frame (when grip is near setup height), club shaft points from grip toward the golf ball!
-        if audioImpact.hasAudio && audioImpact.peakRatio > 8.0 && t == audioImpact.frameIndex {
+        // At visual impact frame (when grip is near setup height), club shaft points from grip toward the golf ball!
+        if t == kinImpactIdx && ballInfo.confidence >= 0.35 {
             let g = grips[t]
             let impAng = atan2(ballInfo.y - g.y, ballInfo.x - g.x) * 180.0 / .pi
             let dImp = abs(angleDiffDeg(angB, impAng))
-            if dImp < 24.0 {
-                obsBonus += (24.0 - dImp) * 0.85
+            if dImp < 26.0 {
+                obsBonus += (26.0 - dImp) * 0.90
+            }
+        }
+        // In FO downswing before impact (P5..P6), club shaft must point AWAY from target (upper-left / left for RH),
+        // not forward through the torso/legs.
+        if detectedView == "FO" && t >= kinTopIdx + 2 && t <= kinImpactIdx - 1 {
+            // Away from target is cos(ang)*foTargetDir < 0 (left half-plane for RH); downward-forward is bad
+            let rad = angB * .pi / 180.0
+            let pointingForwardDown = (cos(rad) * foTargetDir > 0.15) && (sin(rad) > 0.15)
+            if pointingForwardDown {
+                obsBonus -= 14.0
             }
         }
 
@@ -1028,7 +1178,7 @@ for t in 0..<nFrames {
     let refinedDeg = refinedRad * 180.0 / .pi
 
     var shaftLen = rayLengthGrid[t][b]
-    if audioImpact.hasAudio && audioImpact.peakRatio > 8.0 && t == audioImpact.frameIndex && ballInfo.confidence > 0.3 {
+    if t == kinImpactIdx && ballInfo.confidence >= 0.35 {
         shaftLen = hypot(ballInfo.x - grips[t].x, ballInfo.y - grips[t].y)
     } else if t > 0 && t < nFrames - 1 {
         shaftLen = 0.25 * rayLengthGrid[t - 1][chosenBins[t - 1]] + 0.5 * shaftLen + 0.25 * rayLengthGrid[t + 1][chosenBins[t + 1]]

@@ -8,7 +8,17 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
-from norms import NORMS, SCORING_VERSION, band_score, is_plausible, metric_score, metric_z, norm_payload, score_from_z
+from norms import (
+    NORMS,
+    SCORING_VERSION,
+    band_score,
+    infer_club_from_text,
+    is_plausible,
+    metric_score,
+    metric_z,
+    norm_payload,
+    score_from_z,
+)
 
 
 P_POSITION_INFO: Dict[str, Dict[str, str]] = {
@@ -127,7 +137,8 @@ def _status_tag(score: float) -> str:
 
 def detect_p_positions(vision: Dict[str, Any]) -> Dict[str, int]:
     """
-    Detects exact frame indices for P1..P9 using fused acoustic transient + wrist/club kinematics.
+    Detects exact frame indices for P1..P9 using kinematic-first swing-arc detection
+    fused with validated audio transients (immune to range neighbors and audio-video lag).
     Works across 30fps, 120fps, and 240fps clips.
     """
     frames = vision["frames"]
@@ -135,97 +146,128 @@ def detect_p_positions(vision: Dict[str, Any]) -> Dict[str, int]:
     fps = max(15.0, float(vision.get("fps", 30.0)))
     view = vision.get("cameraView", "DTL")
     handed = vision.get("handedness", "RH")
-    ball = vision["ball"]
-    bx, by = float(ball["x"]), float(ball["y"])
 
     grip_x = [float(f["grip"]["x"]) for f in frames]
     grip_y = [float(f["grip"]["y"]) for f in frames]
+    tip_x = [float(f["shaft"]["tipX"]) for f in frames]
+    tip_y = [float(f["shaft"]["tipY"]) for f in frames]
     grip_speed = [0.0] * n
     for i in range(1, n):
         grip_speed[i] = math.hypot(grip_x[i] - grip_x[i - 1], grip_y[i] - grip_y[i - 1]) * fps
 
-    # Baseline setup grip position from quiet early frames
+    # Baseline setup grip & body scale from quiet early frames
     early_n = max(3, min(10, n // 7))
     base_gx = sorted(grip_x[:early_n])[early_n // 2]
     base_gy = sorted(grip_y[:early_n])[early_n // 2]
+    base_tx = sorted(tip_x[:early_n])[early_n // 2]
+    base_ty = sorted(tip_y[:early_n])[early_n // 2]
 
-    # 1. Identify P7 Impact first (anchor of swing) or P4 -> P7 pair
-    audio = vision.get("audioImpact", {})
-    has_strong_audio = bool(audio.get("hasAudio")) and float(audio.get("peakRatio", 0.0)) >= 8.0
-    audio_idx = int(audio.get("frameIndex", -1))
+    early_lm = _extract_body_landmarks(frames[early_n // 2], handed)
+    body_scale = max(140.0, early_lm["ankleMid"][1] - early_lm["upperSpine"][1])
 
-    # Find P4 Top candidate window (hands high before impact)
-    # If strong audio impact is present, P4 MUST precede audio_idx by at least 0.14s
-    min_downswing_frames = max(3, int(round(0.14 * fps)))
+    min_downswing_frames = max(3, int(round(0.15 * fps)))
     max_downswing_frames = max(10, int(round(0.55 * fps)))
 
-    if has_strong_audio and min_downswing_frames + 3 <= audio_idx <= n - 3:
-        # Refine exact P7 within [audio_idx - 2 .. audio_idx + 1] where grip is closest to impact zone
-        cand_lo = max(min_downswing_frames + 2, audio_idx - 2)
-        cand_hi = min(n - 2, audio_idx + 1)
-        best_p7 = audio_idx
-        best_p7_cost = 1e18
-        for idx in range(cand_lo, cand_hi + 1):
-            # At impact, hands are back down near setup height and moving fast toward/past ball
-            dy_pen = abs(grip_y[idx] - base_gy) * 1.3 + abs(grip_x[idx] - base_gx) * 0.7
-            audio_pen = abs(idx - audio_idx) * 26.0
-            cost = dy_pen + audio_pen
-            if cost < best_p7_cost:
-                best_p7_cost = cost
-                best_p7 = idx
-        p7 = best_p7
-    else:
-        # Pure kinematic detection: find fast downward/through-ball sweep after highest backswing peak
-        # First locate overall swing peak hand speed in middle 20%..85% of clip
-        lo_s = max(4, int(n * 0.20))
-        hi_s = min(n - 3, int(n * 0.85))
-        best_p7 = (lo_s + hi_s) // 2
-        best_score = -1e18
-        for idx in range(lo_s, hi_s + 1):
-            # Must have had significantly higher hands (smaller y) within prior 0.14..0.50s
-            p4_lo = max(1, idx - max_downswing_frames)
-            p4_hi = max(1, idx - min_downswing_frames)
-            if p4_lo > p4_hi:
-                continue
-            min_prior_y = min(grip_y[p4_lo : p4_hi + 1])
-            drop = base_gy - min_prior_y
-            near_setup = -math.hypot(grip_x[idx] - base_gx, grip_y[idx] - base_gy)
-            score = drop * 1.8 + grip_speed[idx] * 0.14 + near_setup * 1.2
-            if score > best_score:
-                best_score = score
-                best_p7 = idx
-        p7 = best_p7
+    # 1. Kinematic-first P7 Impact: find true (top -> impact) downswing pair where hands rose
+    #    significantly in backswing, dropped sharply, and hit the lowest point (local max y)
+    #    of the downswing arc before rising into follow-through.
+    lo_s = max(min_downswing_frames + 2, int(n * 0.16))
+    hi_s = min(n - 3, int(n * 0.90))
+    best_p7 = max(lo_s, min(hi_s, n // 2))
+    best_p7_score = -1e18
+    rise_win = max(2, int(round(0.14 * fps)))
 
-    # 2. P4 Top of Backswing: apex of backswing coil & hand elevation prior to P7
+    for idx in range(lo_s, hi_s + 1):
+        p4_lo_c = max(1, idx - max_downswing_frames)
+        p4_hi_c = max(1, idx - min_downswing_frames)
+        if p4_lo_c > p4_hi_c:
+            continue
+        min_prior_y = min(grip_y[p4_lo_c : p4_hi_c + 1])
+        rise = base_gy - min_prior_y
+        drop = grip_y[idx] - min_prior_y
+        if rise < body_scale * 0.20 or drop < rise * 0.45:
+            continue
+        is_arc_bottom = grip_y[idx] >= grip_y[idx - 1] and grip_y[idx] >= grip_y[idx + 1]
+        bottom_bonus = 120.0 if is_arc_bottom else 0.0
+        rise_after = max(0.0, grip_y[idx] - grip_y[min(n - 1, idx + rise_win)])
+        near_setup = (
+            -abs(grip_y[idx] - base_gy) * 1.1
+            - abs(grip_x[idx] - base_gx) * (0.85 if view == "FO" else 0.45)
+        )
+        score = (
+            drop * 1.9
+            + min(rise_after, body_scale * 0.45) * 1.1
+            + bottom_bonus
+            + min(grip_speed[idx], 4000.0) * 0.03
+            + near_setup
+        )
+        if score > best_p7_score:
+            best_p7_score = score
+            best_p7 = idx
+
+    # Optional zero-lag audio tie-breaker ONLY when a strong audio peak aligns within +/-1 frame of
+    # kinematic impact. If audio lags visual impact by 2-5 frames (e.g. Bluetooth/OnForm latency)
+    # or came from a range neighbor elsewhere in the clip, keep exact visual/kinematic P7!
+    audio = vision.get("audioImpact", {})
+    env = audio.get("envelopePerFrame") or []
+    if env and len(env) == n:
+        env_sq = [float(e) * float(e) for e in env]
+        med_e = max(sorted(env_sq)[n // 2], 1e-9)
+        zero_lag_lo = max(lo_s, best_p7 - 1)
+        zero_lag_hi = min(hi_s, best_p7 + 1)
+        best_a = max(range(zero_lag_lo, zero_lag_hi + 1), key=lambda k: env_sq[k])
+        if env_sq[best_a] / med_e >= 12.0:
+            # Prefer audio frame only if hands are still within 15px of downswing bottom
+            if grip_y[best_p7] - grip_y[best_a] <= 15.0:
+                best_p7 = best_a
+    p7 = best_p7
+
+    # 2. P4 Top of Backswing (transition turnaround — end of top plateau just before hands drop)
     p4_lo = max(2, p7 - max_downswing_frames)
     p4_hi = max(2, p7 - min_downswing_frames)
     best_p4 = p4_lo
     best_p4_score = -1e18
     for idx in range(p4_lo, p4_hi + 1):
-        # High hands (-grip_y) + away-from-target coil in FO or deep turn in DTL + pause/transition minimum speed
         height_gain = base_gy - grip_y[idx]
-        if view == "FO":
-            coil = (base_gx - grip_x[idx]) if handed == "RH" else (grip_x[idx] - base_gx)
-        else:
-            coil = (base_gx - grip_x[idx]) if handed == "RH" else (grip_x[idx] - base_gx)
-        # Prefer the true transition turnaround (slightly lower grip speed at apex)
-        pause_bonus = -0.025 * grip_speed[idx]
-        score = height_gain * 1.45 + coil * 0.55 + pause_bonus
+        coil = (base_gx - grip_x[idx]) if handed == "RH" else (grip_x[idx] - base_gx)
+        pause_bonus = -0.028 * grip_speed[idx]
+        score = height_gain * 1.55 + coil * (0.40 if view == "FO" else 0.25) + pause_bonus
         if score > best_p4_score:
             best_p4_score = score
             best_p4 = idx
-    p4 = best_p4
 
-    # 3. P1 Address: walk backward from P4 to where grip first leaves the setup zone (> 18px displacement)
-    disp_thresh = max(14.0, (base_gy - grip_y[p4]) * 0.075)
-    takeaway_start = max(1, p4 - int(round(1.15 * fps)))
+    # Refine P4 to the true transition turnaround (latest frame at >=96% peak height with low speed)
+    peak_gain = max(10.0, base_gy - grip_y[best_p4])
+    turn_hi = min(p4_hi, best_p4 + max(2, int(round(0.10 * fps))))
+    p4_turn = best_p4
+    for idx in range(best_p4, turn_hi + 1):
+        gain = base_gy - grip_y[idx]
+        dy_now = grip_y[idx] - grip_y[idx - 1]
+        if gain >= 0.96 * peak_gain and dy_now <= max(8.0, peak_gain * 0.025):
+            if grip_speed[idx] <= grip_speed[p4_turn] * 1.25:
+                p4_turn = idx
+    p4 = p4_turn
+
+    # 3. P1 Address: walk backward from P4 to where takeaway motion begins.
+    #    In DTL, early takeaway moves into camera depth (Z-axis), so 2D grip displacement is ~2x smaller
+    #    than in FO; tighten the DTL threshold and check clubhead displacement too for DTL/FO tempo parity.
+    total_rise = max(20.0, base_gy - grip_y[p4])
+    if view == "DTL":
+        disp_thresh = max(6.0, total_rise * 0.032)
+        club_thresh = max(14.0, total_rise * 0.075)
+    else:
+        disp_thresh = max(12.0, total_rise * 0.065)
+        club_thresh = max(22.0, total_rise * 0.11)
+
+    takeaway_start = max(1, p4 - int(round(1.25 * fps)))
     for idx in range(p4, 0, -1):
-        d = math.hypot(grip_x[idx] - base_gx, grip_y[idx] - base_gy)
-        if d <= disp_thresh:
+        d_grip = math.hypot(grip_x[idx] - base_gx, grip_y[idx] - base_gy)
+        d_club = math.hypot(tip_x[idx] - base_tx, tip_y[idx] - base_ty)
+        if d_grip <= disp_thresh and (d_club <= club_thresh or d_grip <= disp_thresh * 0.55):
             takeaway_start = idx
             break
-    # Step slightly back into calm address (2 frames before takeaway motion begins)
-    p1 = max(0, takeaway_start - max(1, int(round(0.06 * fps))))
+    # Step slightly back into calm address (1 frame at 30fps before takeaway motion begins)
+    p1 = max(0, takeaway_start - max(1, int(round(0.035 * fps))))
 
     # Ensure strictly ordered window P1 < P2 < P3 < P4
     lead_shoulder_key = "leftShoulder" if handed == "RH" else "rightShoulder"
@@ -241,7 +283,6 @@ def detect_p_positions(vision: Dict[str, Any]) -> Dict[str, int]:
     for idx in range(p2_lo, p2_hi + 1):
         frac_rise = (grip_y[p1] - grip_y[idx]) / total_rise
         ang = float(frames[idx]["shaft"]["angleDeg"])
-        # Horizontal shaft is near 0 deg or +/-180 deg in image
         horiz_err = min(abs(ang), abs(abs(ang) - 180.0))
         err = abs(frac_rise - 0.34) * 100.0 + (horiz_err * 0.45 if view == "FO" else abs(frac_rise - 0.36) * 40.0)
         if err < best_p2_err:
@@ -269,19 +310,19 @@ def detect_p_positions(vision: Dict[str, Any]) -> Dict[str, int]:
             best_p3 = idx
     p3 = best_p3
 
-    # 6. P5 Transition & P6 Delivery (Last parallel before impact)
+    # 6. P5 Transition (lead arm parallel downswing) & P6 Delivery (belt/trail-thigh lag checkpoint)
     down_span = max(2, p7 - p4)
-    p5 = min(p7 - 1, max(p4 + 1, p4 + max(1, int(round(down_span * 0.35)))))
+    p5 = min(p7 - 2, max(p4 + 1, p4 + max(1, int(round(down_span * 0.45))))) if down_span >= 4 else min(p7 - 1, p4 + 1)
 
-    # P6: hands at trail-thigh / waist height (~68-76% of drop from P4 to P7)
-    p6_lo = min(p7 - 1, max(p5, p4 + 1))
+    p6_lo = min(p7 - 1, max(p5 + 1, p4 + 1)) if down_span >= 4 else min(p7 - 1, max(p5, p4 + 1))
     p6_hi = max(p6_lo, p7 - 1)
     best_p6 = p6_hi
     total_drop = max(20.0, grip_y[p7] - grip_y[p4])
+    target_drop = 0.78 if view == "DTL" else 0.74
     best_p6_err = 1e18
     for idx in range(p6_lo, p6_hi + 1):
         frac_drop = (grip_y[idx] - grip_y[p4]) / total_drop
-        err = abs(frac_drop - 0.70) * 100.0
+        err = abs(frac_drop - target_drop) * 100.0
         if err < best_p6_err:
             best_p6_err = err
             best_p6 = idx
@@ -427,6 +468,7 @@ def _extract_body_landmarks(frame: Dict[str, Any], handed: str) -> Dict[str, Tup
 def analyze_swing(
     vision: Dict[str, Any],
     reference_analysis: Optional[Dict[str, Any]] = None,
+    club_hint: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Computes full biomechanical analysis, Tour & optional Reference grading,
@@ -437,6 +479,7 @@ def analyze_swing(
     handed = vision.get("handedness", "RH")
     fps = max(15.0, float(vision.get("fps", 30.0)))
     ball = (float(vision["ball"]["x"]), float(vision["ball"]["y"]))
+    club_class, club_label = infer_club_from_text(club_hint or vision.get("videoPath"))
 
     p_idx = detect_p_positions(vision)
     lm = {p: _extract_body_landmarks(frames[idx], handed) for p, idx in p_idx.items()}
@@ -539,15 +582,16 @@ def analyze_swing(
         # 8. Finish Spine Balance (P9)
         finish_spine_deg = round(_angle_from_vertical_deg(lm["P9"]["hipMid"], lm["P9"]["upperSpine"]), 1)
 
-        # Score each DTL metric against Tour Corridors
-        s_spine_p1 = metric_score("spine_address", spine_p1)
-        s_knee_p1 = metric_score("knee_flex", knee_flex_p1)
-        s_early_ext = metric_score("tush_line", early_ext_pct)
-        s_posture_ret = metric_score("posture_retention", spine_delta_p7)
-        s_transition = metric_score("plane_transition", plane_transition_delta)
-        s_delivery_plane = metric_score("delivery_plane", p6_vs_corridor)
-        s_head_box = metric_score("head_box", head_vert_pct)
-        s_finish = metric_score("finish_balance", finish_spine_deg)
+        # Score each DTL metric against Tour Corridors (club-aware for setup posture)
+        spine_norm = norm_payload("spine_address", club_class)
+        s_spine_p1 = metric_score("spine_address", spine_p1, club_class)
+        s_knee_p1 = metric_score("knee_flex", knee_flex_p1, club_class)
+        s_early_ext = metric_score("tush_line", early_ext_pct, club_class)
+        s_posture_ret = metric_score("posture_retention", spine_delta_p7, club_class)
+        s_transition = metric_score("plane_transition", plane_transition_delta, club_class)
+        s_delivery_plane = metric_score("delivery_plane", p6_vs_corridor, club_class)
+        s_head_box = metric_score("head_box", head_vert_pct, club_class)
+        s_finish = metric_score("finish_balance", finish_spine_deg, club_class)
 
         metrics = [
             {
@@ -556,17 +600,17 @@ def analyze_swing(
                 "position": "P1",
                 "value": spine_p1,
                 "unit": "°",
-                "tourRange": "32° – 44°",
-                "idealMin": 32.0,
-                "idealMax": 44.0,
+                "tourRange": f"{spine_norm['lo']:g}° – {spine_norm['hi']:g}°",
+                "idealMin": spine_norm["lo"],
+                "idealMax": spine_norm["hi"],
                 "score": s_spine_p1,
                 "status": _status_tag(s_spine_p1),
                 "insight": (
                     f"Athletic {spine_p1}° hip hinge puts shoulders squarely over toes."
                     if s_spine_p1 >= 85
                     else (
-                        f"Too upright at {spine_p1}° — hinge more from the hip sockets (target 36°–40°)."
-                        if spine_p1 < 32.0
+                        f"Too upright at {spine_p1}° — hinge more from the hip sockets (target {spine_norm['lo']:g}°–{spine_norm['hi']:g}°)."
+                        if spine_p1 < spine_norm["lo"]
                         else f"Excessive forward bend ({spine_p1}°) — stand slightly taller for freer turn."
                     )
                 ),
@@ -860,25 +904,46 @@ def analyze_swing(
 
         # 6. Impact Forward Shaft Lean (P7): positive when hands lead ahead of clubhead/ball toward target
         imp_grip = lm["P7"]["grip"]
-        # Use ball position as true strike point if ball confidence is solid, blended with shaft vector
-        strike_pt = ball if float(vision["ball"]["confidence"]) >= 0.35 else lm["P7"]["clubTip"]
-        shaft_lean_p7 = round(
-            math.degrees(math.atan2((imp_grip[0] - strike_pt[0]) * target_dir, max(20.0, strike_pt[1] - imp_grip[1]))),
-            1,
+        # Validate FO ball lies in foreground below ankles & well below grip before using as strike point
+        ball_valid_fo = (
+            float(vision["ball"]["confidence"]) >= 0.35
+            and ball[1] >= p1_lm["ankleMid"][1] - 0.08 * torso_len
+            and ball[1] > imp_grip[1] + 0.25 * torso_len
         )
+        tip7 = lm["P7"]["clubTip"]
+        tip7_valid = (tip7[1] - imp_grip[1]) > 0.25 * torso_len
+        strike_pt = ball if ball_valid_fo else (tip7 if tip7_valid else ball)
+        raw_lean_p7 = math.degrees(
+            math.atan2((imp_grip[0] - strike_pt[0]) * target_dir, max(20.0, strike_pt[1] - imp_grip[1]))
+        )
+        # In FO with a teed driver/wood, the ball sits forward of center & closer to camera than the hands,
+        # creating a negative perspective-parallax angle even when the address shaft is vertical. Remove only
+        # excess negative P1 parallax (beyond -2 deg) so iron forward lean is untouched.
+        parallax_bias = 0.0
+        if ball_valid_fo:
+            p1_grip = p1_lm["grip"]
+            p1_ball_ang = math.degrees(
+                math.atan2((p1_grip[0] - ball[0]) * target_dir, max(20.0, ball[1] - p1_grip[1]))
+            )
+            if p1_ball_ang < -2.0:
+                parallax_bias = p1_ball_ang + 2.0
+        shaft_lean_p7 = round(raw_lean_p7 - parallax_bias, 1)
 
         # 7. Post-Impact Extension (Hand Release Width at P8)
         hand_ext_p8_pct = round((_dist(lm["P8"]["grip"], lm["P8"]["upperSpine"]) / torso_len) * 100.0, 1)
 
-        # Score FO Metrics
-        s_spine_p1 = metric_score("secondary_tilt", spine_tilt_away_p1)
-        s_stance = metric_score("stance_width", stance_ratio)
-        s_sway_p4 = metric_score("hip_sway", hip_shift_p4_pct)
-        s_lead_arm = metric_score("lead_arm_top", hand_width_p4_pct)
-        s_lag_p6 = metric_score("wrist_lag", lag_p6)
-        s_weight_p7 = metric_score("weight_shift", hip_shift_p7_pct)
-        s_shaft_lean = metric_score("shaft_lean", shaft_lean_p7)
-        s_head_fo = metric_score("head_stability_fo", abs(head_sway_p4_pct))
+        # Score FO Metrics (club-aware for setup tilt, stance width, and impact shaft lean)
+        tilt_norm = norm_payload("secondary_tilt", club_class)
+        stance_norm = norm_payload("stance_width", club_class)
+        lean_norm = norm_payload("shaft_lean", club_class)
+        s_spine_p1 = metric_score("secondary_tilt", spine_tilt_away_p1, club_class)
+        s_stance = metric_score("stance_width", stance_ratio, club_class)
+        s_sway_p4 = metric_score("hip_sway", hip_shift_p4_pct, club_class)
+        s_lead_arm = metric_score("lead_arm_top", hand_width_p4_pct, club_class)
+        s_lag_p6 = metric_score("wrist_lag", lag_p6, club_class)
+        s_weight_p7 = metric_score("weight_shift", hip_shift_p7_pct, club_class)
+        s_shaft_lean = metric_score("shaft_lean", shaft_lean_p7, club_class)
+        s_head_fo = metric_score("head_stability_fo", abs(head_sway_p4_pct), club_class)
         s_ext_p8 = band_score(hand_ext_p8_pct, 50.0, 98.0)
 
         metrics = [
@@ -888,17 +953,17 @@ def analyze_swing(
                 "position": "P1",
                 "value": spine_tilt_away_p1,
                 "unit": "°",
-                "tourRange": "2° – 11° away",
-                "idealMin": 2.0,
-                "idealMax": 11.0,
+                "tourRange": f"{tilt_norm['lo']:g}° – {tilt_norm['hi']:g}° away",
+                "idealMin": tilt_norm["lo"],
+                "idealMax": tilt_norm["hi"],
                 "score": s_spine_p1,
                 "status": _status_tag(s_spine_p1),
                 "insight": (
                     f"Clean {spine_tilt_away_p1}° secondary axis tilt sets your head nicely behind the golf ball."
                     if s_spine_p1 >= 84
                     else (
-                        f"Upper body leans toward target ({spine_tilt_away_p1:+.1f}°) — bump hips slightly forward to set ~6° tilt away."
-                        if spine_tilt_away_p1 < 2.0
+                        f"Upper body leans toward target ({spine_tilt_away_p1:+.1f}°) — bump hips slightly forward to set ~{tilt_norm['mean']:.0f}° tilt away."
+                        if spine_tilt_away_p1 < tilt_norm["lo"]
                         else f"Excessive tilt away from target ({spine_tilt_away_p1}°) — can cause low-point behind ball."
                     )
                 ),
@@ -909,9 +974,9 @@ def analyze_swing(
                 "position": "P1",
                 "value": stance_ratio,
                 "unit": "×",
-                "tourRange": "1.00× – 1.38× shoulders",
-                "idealMin": 0.98,
-                "idealMax": 1.38,
+                "tourRange": f"{stance_norm['lo']:.2f}× – {stance_norm['hi']:.2f}× shoulders",
+                "idealMin": stance_norm["lo"],
+                "idealMax": stance_norm["hi"],
                 "score": s_stance,
                 "status": _status_tag(s_stance),
                 "insight": f"Stance is {stance_ratio}× shoulder width — stable athletic base.",
@@ -990,19 +1055,23 @@ def analyze_swing(
             },
             {
                 "id": "shaft_lean",
-                "label": "Impact Forward Shaft Lean",
+                "label": "Impact Shaft Lean" if club_class == "driver" else "Impact Forward Shaft Lean",
                 "position": "P7",
                 "value": shaft_lean_p7,
                 "unit": "°",
-                "tourRange": "+2° – +13° forward",
-                "idealMin": 2.0,
-                "idealMax": 13.0,
+                "tourRange": f"{lean_norm['lo']:+g}° – {lean_norm['hi']:+g}°",
+                "idealMin": lean_norm["lo"],
+                "idealMax": lean_norm["hi"],
                 "score": s_shaft_lean,
                 "status": _status_tag(s_shaft_lean),
                 "insight": (
-                    f"Crisp +{shaft_lean_p7:.1f}° forward shaft lean compresses the ball with hands leading."
+                    f"Crisp {shaft_lean_p7:+.1f}° shaft lean at impact inside the Tour {club_label or club_class} corridor."
                     if s_shaft_lean >= 84
-                    else f"Shaft lean is {shaft_lean_p7:+.1f}° at impact — work on keeping lead wrist flat (bowed) ahead of ball."
+                    else (
+                        f"Shaft lean is {shaft_lean_p7:+.1f}° at impact — work on keeping hands slightly ahead of clubhead through strike."
+                        if shaft_lean_p7 < lean_norm["lo"]
+                        else f"Excessive forward shaft lean ({shaft_lean_p7:+.1f}°) delofts the face — let the clubhead release naturally."
+                    )
                 ),
             },
             {
@@ -1062,14 +1131,14 @@ def analyze_swing(
             ],
         }
 
-        if shaft_lean_p7 < 2.0 or lag_p6 > 108.0:
+        if shaft_lean_p7 < lean_norm["lo"] or lag_p6 > 108.0:
             faults_and_drills.append({
                 "severity": "primary",
                 "title": "Early Release / Scooping Through Impact",
                 "positions": ["P6", "P7", "P8"],
                 "diagnosis": (
                     f"Delivery lag opens to {lag_p6}° at P6 with {shaft_lean_p7:+.1f}° shaft lean at P7. "
-                    f"Letting the clubhead pass or catch the hands early adds loft and hurts turf compression."
+                    f"Letting the clubhead pass or catch the hands early adds loft and hurts strike consistency."
                 ),
                 "drill": "Punisher / Alignment-Stick Lead-Side Drill: Grip an alignment stick extending 18\" past the butt of the club along your lead hip. Hit half-speed 8-irons without the stick slapping your lead ribs before P8.",
             })
@@ -1130,8 +1199,8 @@ def analyze_swing(
     for m in metrics:
         if m["id"] not in NORMS:
             continue
-        npay = norm_payload(m["id"])
-        z = metric_z(m["id"], float(m["value"]))
+        npay = norm_payload(m["id"], club_class)
+        z = metric_z(m["id"], float(m["value"]), club_class)
         m["idealMin"], m["idealMax"] = npay["lo"], npay["hi"]
         m["tourMean"], m["tourSd"] = npay["mean"], npay["sd"]
         m["normBasis"] = npay["basis"]
@@ -1211,6 +1280,8 @@ def analyze_swing(
         "cameraView": view,
         "cameraConfidence": round(float(vision.get("cameraConfidence", 0.9)), 2),
         "handedness": handed,
+        "clubClass": club_class,
+        "clubLabel": club_label,
         "width": vision["width"],
         "height": vision["height"],
         "fps": round(fps, 1),

@@ -146,7 +146,7 @@ def _run_vision_and_render(
         vision_data = json.load(f)
 
     ref_record = reference_lookup(vision_data["cameraView"]) if reference_lookup else None
-    analysis = analyze_swing(vision_data, reference_analysis=ref_record)
+    analysis = analyze_swing(vision_data, reference_analysis=ref_record, club_hint=original_filename)
     frame_files = render_annotated_freeze_frames(stored_video_path, vision_data, analysis, frames_dir)
     analysis["renderVersion"] = RENDER_VERSION
 
@@ -332,12 +332,29 @@ def reanalyze_existing_swing(
     with open(vision_json_path, "r", encoding="utf-8") as f:
         vision_data = json.load(f)
 
+    if handedness or forced_view:
+        live_track = [
+            {
+                "t": round(float(fr["timestamp"]), 4),
+                "grip": [round(float(fr["grip"]["x"]), 1), round(float(fr["grip"]["y"]), 1)],
+                "tip": [round(float(fr["shaft"]["tipX"]), 1), round(float(fr["shaft"]["tipY"]), 1)],
+                "joints": {
+                    k: [round(float(v["x"]), 1), round(float(v["y"]), 1)]
+                    for k, v in fr["joints"].items()
+                    if v.get("confidence", 0) > 0.15
+                },
+            }
+            for fr in vision_data["frames"]
+        ]
+        with open(os.path.join(swing_dir, "track.json"), "w", encoding="utf-8") as tf:
+            json.dump(live_track, tf)
+
     with _DB_LOCK:
         db = _load_db()
         ref_id = db.get("referenceByView", {}).get(vision_data["cameraView"])
         ref_rec = next((s for s in db["swings"] if s["id"] == ref_id and s["id"] != swing_id), None)
 
-    analysis = analyze_swing(vision_data, reference_analysis=ref_rec)
+    analysis = analyze_swing(vision_data, reference_analysis=ref_rec, club_hint=cur.get("originalFilename"))
     frames_dir = os.path.join(swing_dir, "frames")
     frame_files = render_annotated_freeze_frames(video_file, vision_data, analysis, frames_dir)
     analysis["renderVersion"] = RENDER_VERSION
@@ -376,7 +393,7 @@ def refresh_all_reference_comparisons() -> Dict[str, Any]:
                 vision_data = json.load(vf)
             ref_id = ref_by_view.get(s["cameraView"])
             ref_rec = swings_by_id.get(ref_id) if (ref_id and ref_id != s["id"]) else None
-            recomputed = analyze_swing(vision_data, reference_analysis=ref_rec)
+            recomputed = analyze_swing(vision_data, reference_analysis=ref_rec, club_hint=s.get("originalFilename"))
             s["referenceComparison"] = recomputed["referenceComparison"]
             db["swings"][i] = s
 
@@ -695,7 +712,9 @@ def migrate_scoring_if_needed() -> None:
             with open(os.path.join(comp_dir, "vision.json"), "r", encoding="utf-8") as f:
                 vision_data = json.load(f)
             video_file = next(os.path.join(comp_dir, f) for f in os.listdir(comp_dir) if f.startswith("video."))
-            analysis = analyze_swing(vision_data)
+            with _DB_LOCK:
+                tc_meta = next((c for c in _load_tour_comps()["comps"] if c["id"] == cid), {})
+            analysis = analyze_swing(vision_data, club_hint=tc_meta.get("club") or tc_meta.get("title"))
             frame_files = render_annotated_freeze_frames(video_file, vision_data, analysis, os.path.join(comp_dir, "frames"))
             analysis["renderVersion"] = RENDER_VERSION
             for p_code, f_dict in frame_files.items():

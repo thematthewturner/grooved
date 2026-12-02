@@ -15,11 +15,12 @@ With k = 2 the expected score of a Tour player drawn from the norm is 100 / sqrt
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, Optional, Tuple
 
 SCORE_BANDWIDTH_SD = 2.0
 TOUR_WINDOW_Z = 1.645  # published Tour window = central 90% of the Tour population
-SCORING_VERSION = 2
+SCORING_VERSION = 3
 
 # Evidence library used by the norms, the coaching knowledge base and the session report.
 REFERENCES: Dict[str, Dict[str, str]] = {
@@ -129,14 +130,70 @@ NORMS: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Club-class norm adjustments where Tour biomechanics genuinely differ from mid-irons
+# (drivers have taller setup posture, wider stance, slightly more axis tilt away, and neutral/slight-up shaft lean).
+CLUB_NORM_OVERRIDES: Dict[str, Dict[str, Dict[str, float]]] = {
+    "driver": {
+        "spine_address": {"lo": 24.0, "hi": 36.0},
+        "stance_width": {"lo": 1.08, "hi": 1.52},
+        "secondary_tilt": {"lo": 3.0, "hi": 14.0},
+        "shaft_lean": {"lo": -4.0, "hi": 6.0},
+    },
+    "wood": {
+        "spine_address": {"lo": 26.0, "hi": 38.0},
+        "stance_width": {"lo": 1.02, "hi": 1.46},
+        "secondary_tilt": {"lo": 2.0, "hi": 13.0},
+        "shaft_lean": {"lo": -1.0, "hi": 8.0},
+    },
+}
+
+
+def infer_club_from_text(text: Optional[str]) -> Tuple[str, str]:
+    """
+    Infers (club_class, club_label) from an OnForm filename or explicit club label.
+    club_class is one of: 'driver', 'wood', 'iron'.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "iron", ""
+    # Replace underscores, hyphens, and dots with spaces so OnForm filenames like
+    # "..._5 Wood_Auto-Detect.mp4" and "..._Driver_Auto-Detect.mp4" match word boundaries cleanly.
+    low = re.sub(r"[_\-.]+", " ", raw.lower())
+    if re.search(r"\bdriver\b|\b1\s*wood\b|\b1w\b", low):
+        return "driver", "Driver"
+    m_wood = re.search(r"\b([2-9])\s*(wood|w)\b", low)
+    if m_wood:
+        return "wood", f"{m_wood.group(1)} Wood"
+    if re.search(r"\b(fairway|wood|hybrid|rescue)\b", low):
+        return "wood", "Fairway / Hybrid"
+    m_wedge = re.search(r"\b(pitching|gap|sand|lob)\s*wedge\b", low)
+    if m_wedge:
+        return "iron", f"{m_wedge.group(1).title()} Wedge"
+    if re.search(r"\b(wedge|pw|gw|sw|lw)\b", low):
+        return "iron", "Wedge"
+    m_iron = re.search(r"\b([1-9])\s*iron\b", low)
+    if m_iron:
+        return "iron", f"{m_iron.group(1)} Iron"
+    if re.search(r"\biron\b", low):
+        return "iron", "Iron"
+    return "iron", ""
+
+
+def _norm_for(metric_id: str, club_class: Optional[str] = None) -> Dict[str, Any]:
+    base = NORMS[metric_id]
+    if club_class and club_class in CLUB_NORM_OVERRIDES and metric_id in CLUB_NORM_OVERRIDES[club_class]:
+        return {**base, **CLUB_NORM_OVERRIDES[club_class][metric_id]}
+    return base
+
+
 def mean_sd_from_band(lo: float, hi: float) -> Tuple[float, float]:
     mean = 0.5 * (lo + hi)
     sd = max(1e-6, 0.5 * (hi - lo) / TOUR_WINDOW_Z)
     return mean, sd
 
 
-def norm_mean_sd(metric_id: str) -> Tuple[float, float]:
-    n = NORMS[metric_id]
+def norm_mean_sd(metric_id: str, club_class: Optional[str] = None) -> Tuple[float, float]:
+    n = _norm_for(metric_id, club_class)
     return mean_sd_from_band(n["lo"], n["hi"])
 
 
@@ -150,8 +207,8 @@ def z_from_band(value: float, lo: float, hi: float, penalize: str = "both") -> f
     return z
 
 
-def metric_z(metric_id: str, value: float) -> float:
-    n = NORMS[metric_id]
+def metric_z(metric_id: str, value: float, club_class: Optional[str] = None) -> float:
+    n = _norm_for(metric_id, club_class)
     return z_from_band(value, n["lo"], n["hi"], n.get("penalize", "both"))
 
 
@@ -159,8 +216,8 @@ def score_from_z(z: float) -> float:
     return round(100.0 * math.exp(-(z * z) / (2.0 * SCORE_BANDWIDTH_SD * SCORE_BANDWIDTH_SD)), 1)
 
 
-def metric_score(metric_id: str, value: float) -> float:
-    return score_from_z(metric_z(metric_id, value))
+def metric_score(metric_id: str, value: float, club_class: Optional[str] = None) -> float:
+    return score_from_z(metric_z(metric_id, value, club_class))
 
 
 def band_score(value: float, lo: float, hi: float) -> float:
@@ -177,8 +234,8 @@ def is_plausible(metric_id: str, value: Optional[float]) -> bool:
     return bounds[0] <= value <= bounds[1]
 
 
-def norm_payload(metric_id: str) -> Dict[str, Any]:
-    n = NORMS[metric_id]
+def norm_payload(metric_id: str, club_class: Optional[str] = None) -> Dict[str, Any]:
+    n = _norm_for(metric_id, club_class)
     mean, sd = mean_sd_from_band(n["lo"], n["hi"])
     return {
         "lo": n["lo"],

@@ -21,6 +21,17 @@ const state = {
   openMetricId: null,
 
   showMarkup: true,
+  autoCrop: true,
+  showGrid: false,
+  focusMode: false, // "The focus is the focus" — when true, solos only the layer(s) for active metric or top fault
+  layers: {
+    paths: true,    // Backswing & downswing club/hand arcs
+    plane: true,    // Shaft/shoulder plane corridor (DTL) or Lead/Trail posts (FO)
+    spine: true,    // Spine angle, knee flex, arc width, wrist lag, shaft lean
+    tushHead: true, // Tush line & head stability box
+    club: true,     // Current shaft line, grip/tip markers & ball ring
+  },
+  layerMenuOpen: false,
   drawTool: "none",
   drawColor: "#f2f2f2",
   drawingsByKey: {},
@@ -48,13 +59,16 @@ const els = {
   segMedia: $("segMedia"),
   canvasViewport: $("canvasViewport"),
   primaryWrap: $("primaryWrap"),
+  primaryStage: $("primaryStage"),
   primaryChip: $("primaryChip"),
   compareWrap: $("compareWrap"),
+  compareStage: $("compareStage"),
   compareChip: $("compareChip"),
   freezeImg: $("freezeImg"),
   compareImg: $("compareImg"),
   swingVideo: $("swingVideo"),
   liveSvg: $("liveSvg"),
+  compareSvg: $("compareSvg"),
   drawCanvas: $("drawCanvas"),
   videoControls: $("videoControls"),
   btnPlayPause: $("btnPlayPause"),
@@ -63,7 +77,12 @@ const els = {
   videoSlider: $("videoSlider"),
   timeReadout: $("timeReadout"),
   speedSelect: $("speedSelect"),
+  btnToggleCrop: $("btnToggleCrop"),
+  btnToggleGrid: $("btnToggleGrid"),
   btnToggleMarkup: $("btnToggleMarkup"),
+  btnLayerMenu: $("btnLayerMenu"),
+  layerPopover: $("layerPopover"),
+  layerMenuWrap: $("layerMenuWrap"),
   btnUndoDraw: $("btnUndoDraw"),
   btnClearDraw: $("btnClearDraw"),
   btnExportFrame: $("btnExportFrame"),
@@ -465,30 +484,182 @@ function renderGrid() {
   els.gridView.querySelectorAll("[data-open-report]").forEach((el) => (el.onclick = () => openReport(el.dataset.openReport)));
 }
 
+// ---------------- Smart crop & AI overlay layers
+
+const LAYER_DEFS = [
+  { id: "paths", label: "Swing arcs (back & down)", color: "#5aa7f0", dtl: "Backswing & downswing arcs", fo: "Backswing & downswing arcs" },
+  { id: "plane", label: "Swing plane & posts", color: "#f2d16b", dtl: "Shaft & shoulder plane wedge", fo: "Lead & trail stability posts" },
+  { id: "spine", label: "Spine & angle protractors", color: "#3fbf6a", dtl: "Spine tilt & knee flex angles", fo: "Arc width, wrist lag & shaft lean" },
+  { id: "tushHead", label: "Tush line & head box", color: "#f5f5f5", dtl: "Tush line & head stability box", fo: "Head stability box" },
+  { id: "club", label: "Club shaft & ball markers", color: "#f08c50", dtl: "Shaft vector, grip, tip & ball", fo: "Shaft vector, grip, tip & ball" },
+];
+
+const METRIC_LAYERS = {
+  spine_address: ["spine"],
+  knee_flex: ["spine"],
+  tush_line: ["tushHead", "spine"],
+  posture_retention: ["spine"],
+  plane_transition: ["paths", "plane"],
+  delivery_plane: ["paths", "plane", "club"],
+  head_box: ["tushHead"],
+  finish_balance: ["spine"],
+  tempo: ["paths"],
+  secondary_tilt: ["spine"],
+  stance_width: ["plane"],
+  hip_sway: ["plane"],
+  lead_arm_top: ["spine", "paths"],
+  wrist_lag: ["spine", "club"],
+  weight_shift: ["plane"],
+  shaft_lean: ["spine", "club"],
+  head_stability_fo: ["tushHead"],
+};
+
+function activeLayersForSwing(s) {
+  if (!state.showMarkup) return { paths: false, plane: false, spine: false, tushHead: false, club: false, focusLabel: null };
+  if (!state.focusMode || !s) return { ...state.layers, focusLabel: null };
+  let focusMetric = (s.metrics || []).find((m) => m.id === state.openMetricId);
+  if (!focusMetric && s.metrics?.length) {
+    focusMetric = [...s.metrics].sort((a, b) => a.score - b.score)[0];
+  }
+  const keep = new Set(METRIC_LAYERS[focusMetric?.id] || ["paths", "plane"]);
+  return {
+    paths: keep.has("paths"),
+    plane: keep.has("plane"),
+    spine: keep.has("spine"),
+    tushHead: keep.has("tushHead"),
+    club: keep.has("club"),
+    focusLabel: focusMetric ? focusMetric.label : "Priority focus",
+  };
+}
+
+function computeSmartCrop(s) {
+  const w = s?.width || 1080;
+  const h = s?.height || 1920;
+  if (!state.autoCrop || !s?.positions?.P1?.landmarks) {
+    return { cx: 0, cy: 0, cw: w, ch: h, cropped: false, ar: `${w} / ${h}` };
+  }
+  const p1 = s.positions.P1.landmarks;
+  const head = p1.head || [w * 0.5, h * 0.32];
+  const ankle = p1.ankleMid || [w * 0.5, h * 0.82];
+  const hip = p1.hipMid || [w * 0.5, h * 0.58];
+  const bodyH = Math.max(h * 0.14, ankle[1] - head[1]);
+  if (bodyH / h >= 0.50 && w / h >= 0.68 && w / h <= 1.05) {
+    return { cx: 0, cy: 0, cw: w, ch: h, cropped: false, ar: `${w} / ${h}` };
+  }
+  const targetAr = 0.80; // 4:5 studio portrait
+  let ch = Math.min(h, bodyH * 1.88);
+  let cw = Math.min(w, ch * targetAr);
+  ch = Math.min(h, cw / targetAr);
+  cw = ch * targetAr;
+  const cy = Math.max(0, Math.min(h - ch, head[1] - 0.32 * ch));
+  const ref = s.referenceLines || {};
+  const ballX = (ref.ball || p1.grip || hip)[0];
+  const midX = s.cameraView === "DTL" ? 0.5 * (hip[0] + ballX) : 0.5 * (hip[0] + head[0]);
+  const cx = Math.max(0, Math.min(w - cw, midX - 0.5 * cw));
+  return { cx, cy, cw, ch, cropped: true, ar: `${Math.round(cw)} / ${Math.round(ch)}` };
+}
+
+function applyCropStage(stageEl, wrapEl, s) {
+  if (!stageEl || !wrapEl || !s) return;
+  const w = s.width || 1080;
+  const h = s.height || 1920;
+  const crop = computeSmartCrop(s);
+  wrapEl.style.setProperty("--ar", crop.ar);
+  stageEl.style.width = `${(w / crop.cw) * 100}%`;
+  stageEl.style.height = `${(h / crop.ch) * 100}%`;
+  stageEl.style.left = `${(-crop.cx / crop.cw) * 100}%`;
+  stageEl.style.top = `${(-crop.cy / crop.ch) * 100}%`;
+}
+
+function renderLayerPopover(s) {
+  if (!els.layerPopover) return;
+  const L = activeLayersForSwing(s);
+  const focusSub = state.focusMode && L.focusLabel ? L.focusLabel : "The focus is the focus";
+  const rows = LAYER_DEFS.map((d) => {
+    const isOn = state.focusMode ? L[d.id] : Boolean(state.layers[d.id] && state.showMarkup);
+    const sub = s?.cameraView === "FO" ? d.fo : d.dtl;
+    return `<div class="layer-row ${isOn ? "on" : ""}" data-layer-toggle="${d.id}">
+      <span class="sw" style="background:${d.color}"></span>
+      <div style="min-width:0">
+        <div>${esc(d.label)}</div>
+        <div style="font-size:10px;color:var(--text-3)">${esc(sub)}</div>
+      </div>
+      <span class="chk">✓</span>
+    </div>`;
+  }).join("");
+
+  els.layerPopover.innerHTML = `
+    <div class="layer-pop-head">
+      <span>AI Telestrator Paths</span>
+      <button id="btnAllLayers">All on</button>
+    </div>
+    <div class="layer-row focus-row ${state.focusMode && state.showMarkup ? "on" : ""}" id="btnFocusRow">
+      <span class="sw" style="background:var(--accent)"></span>
+      <div style="min-width:0">
+        <div>★ Focus only</div>
+        <div style="font-size:10px;color:var(--text-3)">${esc(focusSub)}</div>
+      </div>
+      <span class="chk">✓</span>
+    </div>
+    ${rows}`;
+
+  $("btnAllLayers")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.showMarkup = true;
+    state.focusMode = false;
+    for (const d of LAYER_DEFS) state.layers[d.id] = true;
+    renderStage();
+    renderInspector();
+  });
+  $("btnFocusRow")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.focusMode = !state.focusMode;
+    if (state.focusMode) state.showMarkup = true;
+    renderStage();
+    renderInspector();
+  });
+  els.layerPopover.querySelectorAll("[data-layer-toggle]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = row.dataset.layerToggle;
+      state.layers[id] = !state.layers[id];
+      state.focusMode = false;
+      state.showMarkup = true;
+      renderStage();
+      renderInspector();
+    });
+  });
+}
+
 // ---------------- Viewer (Analyze & Compare)
 
 function renderViewer(s) {
   const mode = viewMode();
   const posInfo = s.positions[state.selectedPos] || s.positions.P7;
+  const L = activeLayersForSwing(s);
 
   els.segMedia.classList.toggle("hidden", state.module === "compare");
   els.segMedia.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.value === state.media));
+  els.btnToggleCrop?.classList.toggle("on", state.autoCrop);
+  els.btnToggleGrid?.classList.toggle("on", state.showGrid);
   els.btnToggleMarkup.classList.toggle("on", state.showMarkup);
   els.btnToggleMarkup.classList.toggle("active", false);
-  els.primaryWrap.style.setProperty("--ar", aspectOf(s));
+  renderLayerPopover(s);
+
+  applyCropStage(els.primaryStage, els.primaryWrap, s);
 
   if (mode === "freeze" || mode === "compare") {
     els.swingVideo.pause();
     els.swingVideo.classList.add("hidden");
-    els.liveSvg.classList.add("hidden");
     els.videoControls.classList.add("hidden");
     els.freezeImg.classList.remove("hidden");
-    const src = state.showMarkup ? posInfo.annotatedUrl : posInfo.rawUrl;
+    const src = posInfo.rawUrl || posInfo.annotatedUrl;
     if (els.freezeImg.getAttribute("src") !== src) els.freezeImg.src = src;
+    renderSwingOverlaySvg(els.liveSvg, s, state.selectedPos, false, posInfo.timestamp);
+    ensureTrackLoaded(s);
   } else {
     els.freezeImg.classList.add("hidden");
     els.swingVideo.classList.remove("hidden");
-    els.liveSvg.classList.toggle("hidden", !state.showMarkup);
     els.videoControls.classList.remove("hidden");
     if (els.swingVideo.dataset.swingId !== s.id) {
       els.swingVideo.dataset.swingId = s.id;
@@ -509,19 +680,96 @@ function renderViewer(s) {
     const comp = resolveCompareTarget(s);
     els.compareWrap.classList.remove("hidden");
     els.canvasViewport.classList.add("split");
-    els.compareWrap.style.setProperty("--ar", aspectOf(comp));
+    applyCropStage(els.compareStage, els.compareWrap, comp);
     const cPos = comp.positions[state.selectedPos] || comp.positions.P7;
-    const cSrc = state.showMarkup ? cPos.annotatedUrl : cPos.rawUrl;
+    const cSrc = cPos.rawUrl || cPos.annotatedUrl;
     if (els.compareImg.getAttribute("src") !== cSrc) els.compareImg.src = cSrc;
+    renderSwingOverlaySvg(els.compareSvg, comp, state.selectedPos, false, cPos.timestamp);
+    ensureTrackLoaded(comp);
+
+    const sameComps = (state.tourComps || []).filter((c) => c.cameraView === s.cameraView);
+    const otherComps = (state.tourComps || []).filter((c) => c.cameraView !== s.cameraView);
+    const peers = state.swings.filter((x) => x.id !== s.id);
+    const allTargets = [...sameComps, ...otherComps, ...peers];
+
     els.primaryChip.classList.remove("hidden");
-    els.primaryChip.innerHTML = `<span class="chip">You · ${esc(s.title)} <span class="muted">${s.cameraView}</span></span>`;
-    els.compareChip.innerHTML = `<span class="chip">${comp.isTourComp ? icon("target", "sm") : ""}${esc(comp.isTourComp ? comp.player : comp.title)} <span class="muted">${
-      comp.isTourComp ? `${esc(comp.club)} · ` : ""
-    }${comp.cameraView}</span></span>`;
+    els.primaryChip.innerHTML = `
+      <div class="chip-select-wrap" title="Switch your swing">
+        <select class="chip-select" id="primarySwingSelect" style="padding-right:14px">
+          ${state.swings
+            .map(
+              (sw) =>
+                `<option value="${sw.id}" ${sw.id === s.id ? "selected" : ""}>You · ${esc(sw.title)} (${sw.cameraView} · ${Math.round(sw.overallScore)})</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+      ${state.focusMode && L.focusLabel ? `<span class="chip">★ Focus · ${esc(L.focusLabel)}</span>` : ""}`;
+
+    els.compareChip.innerHTML = `
+      <div class="chip-select-wrap" title="Choose Tour Pro or swing to compare against">
+        ${comp.isTourComp ? icon("target", "sm") : icon("star", "sm")}
+        <select class="chip-select" id="compareTargetSelect">
+          ${
+            sameComps.length
+              ? `<optgroup label="Tour Pros (${s.cameraView})">${sameComps
+                  .map((c) => `<option value="${c.id}" ${c.id === comp.id ? "selected" : ""}>${esc(c.player)} · ${esc(c.club)} (${c.cameraView})</option>`)
+                  .join("")}</optgroup>`
+              : ""
+          }
+          ${
+            peers.length
+              ? `<optgroup label="Your Swings">${peers
+                  .map(
+                    (p) =>
+                      `<option value="${p.id}" ${p.id === comp.id ? "selected" : ""}>${esc(p.title)} (${p.cameraView} · ${Math.round(p.overallScore)}${
+                        state.referenceByView[p.cameraView] === p.id ? " ★" : ""
+                      })</option>`
+                  )
+                  .join("")}</optgroup>`
+              : ""
+          }
+          ${
+            otherComps.length
+              ? `<optgroup label="Tour Pros (Other View)">${otherComps
+                  .map((c) => `<option value="${c.id}" ${c.id === comp.id ? "selected" : ""}>${esc(c.player)} · ${esc(c.club)} (${c.cameraView})</option>`)
+                  .join("")}</optgroup>`
+              : ""
+          }
+        </select>
+        <button class="chip-nav" id="btnPrevComp" title="Previous compare golfer">‹</button>
+        <button class="chip-nav" id="btnNextComp" title="Next compare golfer">›</button>
+      </div>`;
+
+    $("primarySwingSelect")?.addEventListener("change", (e) => {
+      state.selectedSwingId = e.target.value;
+      renderAll();
+    });
+    $("compareTargetSelect")?.addEventListener("change", (e) => {
+      state.compareSwingId = e.target.value;
+      renderStage();
+      renderInspector();
+    });
+    const cycleComp = (dir) => {
+      if (!allTargets.length) return;
+      const idx = Math.max(0, allTargets.findIndex((x) => x.id === comp.id));
+      const next = allTargets[(idx + dir + allTargets.length) % allTargets.length];
+      state.compareSwingId = next.id;
+      renderStage();
+      renderInspector();
+    };
+    $("btnPrevComp")?.addEventListener("click", () => cycleComp(-1));
+    $("btnNextComp")?.addEventListener("click", () => cycleComp(1));
   } else {
     els.compareWrap.classList.add("hidden");
     els.canvasViewport.classList.remove("split");
-    els.primaryChip.classList.add("hidden");
+    if (state.focusMode && L.focusLabel) {
+      els.primaryChip.classList.remove("hidden");
+      els.primaryChip.innerHTML = `<span class="chip">★ Focus · ${esc(L.focusLabel)}</span>`;
+    } else {
+      els.primaryChip.classList.add("hidden");
+      els.primaryChip.innerHTML = "";
+    }
   }
 
   requestAnimationFrame(() => {
@@ -586,11 +834,23 @@ window.addEventListener("resize", () =>
 );
 
 async function ensureTrackLoaded(swing) {
-  if (!swing || state.trackCache[swing.id]) return;
+  if (!swing || !swing.trackUrl || state.trackCache[swing.id]) return;
   try {
     const res = await fetch(swing.trackUrl);
     state.trackCache[swing.id] = await res.json();
-    if (viewMode() === "video" && state.selectedSwingId === swing.id) renderLiveVideoSvg();
+    const cur = currentSwing();
+    if (cur && state.selectedSwingId === swing.id && (state.module === "analyze" || state.module === "compare")) {
+      if (viewMode() === "video") {
+        renderLiveVideoSvg();
+      } else {
+        const posInfo = cur.positions?.[state.selectedPos] || cur.positions?.P7;
+        renderSwingOverlaySvg(els.liveSvg, cur, state.selectedPos, false, posInfo?.timestamp || 0);
+      }
+    }
+    if (state.module === "compare" && state.compareSwingId === swing.id) {
+      const cPos = swing.positions?.[state.selectedPos] || swing.positions?.P7;
+      renderSwingOverlaySvg(els.compareSvg, swing, state.selectedPos, false, cPos?.timestamp || 0);
+    }
   } catch (e) {
     console.warn("Track load failed", e);
   }
@@ -600,67 +860,373 @@ const C_BACK = "#5aa7f0";
 const C_DOWN = "#f08c50";
 const C_PLANE = "#f2d16b";
 const C_GOOD = "#3fbf6a";
+const C_WARN = "#f2b544";
+const C_BAD = "#e5534b";
 const C_WHITE = "#f5f5f5";
 
-function renderLiveVideoSvg() {
-  const s = currentSwing();
-  if (!s || viewMode() !== "video" || !state.showMarkup) {
-    els.liveSvg.innerHTML = "";
+function statusColor(status) {
+  return status === "tour" ? C_GOOD : status === "solid" ? C_WARN : C_BAD;
+}
+
+function catmullRomPts(pts, subdivisions = 4) {
+  if (!pts || pts.length < 3) return pts || [];
+  const out = [];
+  const ext = [pts[0], ...pts, pts[pts.length - 1]];
+  for (let i = 1; i < ext.length - 2; i++) {
+    const p0 = ext[i - 1], p1 = ext[i], p2 = ext[i + 1], p3 = ext[i + 2];
+    for (let s = 0; s < subdivisions; s++) {
+      const t = s / subdivisions;
+      const t2 = t * t;
+      const t3 = t2 * t;
+      const x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+      const y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+      out.push([x, y]);
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+function svgLine(x1, y1, x2, y2, stroke, width, opts = {}) {
+  const { dash = "", opacity = 1, shadow = true, layer = "" } = opts;
+  const dashAttr = dash ? ` stroke-dasharray="${dash}"` : "";
+  const opAttr = opacity < 1 ? ` stroke-opacity="${opacity}"` : "";
+  const layerAttr = layer ? ` data-layer="${layer}"` : "";
+  let out = "";
+  if (shadow) {
+    out += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="rgba(0,0,0,0.34)" stroke-width="${(width * 2.1).toFixed(2)}" stroke-linecap="round"${dashAttr}${layerAttr} />`;
+  }
+  out += `<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round"${dashAttr}${opAttr}${layerAttr} />`;
+  return out;
+}
+
+function svgPoly(pts, stroke, width, u, opts = {}) {
+  if (!pts || pts.length < 2) return "";
+  const { arrow = false, shadow = true, opacity = 1, layer = "" } = opts;
+  const smooth = catmullRomPts(pts, 4);
+  const ptStr = smooth.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  const opAttr = opacity < 1 ? ` stroke-opacity="${opacity}"` : "";
+  const layerAttr = layer ? ` data-layer="${layer}"` : "";
+  let out = "";
+  if (shadow) {
+    out += `<polyline points="${ptStr}" fill="none" stroke="rgba(0,0,0,0.34)" stroke-width="${(width * 2.0).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${layerAttr} />`;
+  }
+  out += `<polyline points="${ptStr}" fill="none" stroke="${stroke}" stroke-width="${width.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"${opAttr}${layerAttr} />`;
+  if (arrow && smooth.length >= 8) {
+    const i = Math.floor(smooth.length * 0.62);
+    const pPrev = smooth[Math.max(0, i - 2)];
+    const pCur = smooth[i];
+    const ang = Math.atan2(pCur[1] - pPrev[1], pCur[0] - pPrev[0]);
+    const wing = 6.0 * u;
+    const lx = pCur[0] - wing * Math.cos(ang - 0.5);
+    const ly = pCur[1] - wing * Math.sin(ang - 0.5);
+    const rx = pCur[0] - wing * Math.cos(ang + 0.5);
+    const ry = pCur[1] - wing * Math.sin(ang + 0.5);
+    out += `<polygon points="${pCur[0].toFixed(1)},${pCur[1].toFixed(1)} ${lx.toFixed(1)},${ly.toFixed(1)} ${rx.toFixed(1)},${ry.toFixed(1)}" fill="${stroke}"${layerAttr} />`;
+  }
+  return out;
+}
+
+function svgPill(x, y, text, accent, u, align = "left", layer = "") {
+  const fs = 20 * u;
+  const h = fs * 1.75;
+  const pad = h * 0.42;
+  const dotR = h * 0.16;
+  const tw = String(text).length * fs * 0.55;
+  const w = pad + dotR * 2 + pad * 0.65 + tw + pad;
+  const x0 = align === "center" ? x - w * 0.5 : align === "right" ? x - w : x;
+  const y0 = align === "center" ? y - h * 0.5 : y;
+  const cy = y0 + h * 0.5;
+  const layerAttr = layer ? ` data-layer="${layer}"` : "";
+  return `<g${layerAttr}>
+    <rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="${(h * 0.5).toFixed(1)}" fill="rgba(12,12,12,0.74)" />
+    <circle cx="${(x0 + pad + dotR).toFixed(1)}" cy="${cy.toFixed(1)}" r="${dotR.toFixed(1)}" fill="${accent}" />
+    <text x="${(x0 + pad + dotR * 2 + pad * 0.65).toFixed(1)}" y="${(cy + fs * 0.34).toFixed(1)}" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="${fs.toFixed(1)}" font-weight="600" fill="rgba(245,245,245,0.96)">${esc(text)}</text>
+  </g>`;
+}
+
+function svgAngle(vertex, rayA, rayB, radius, color, label, u, layer = "") {
+  const vx = vertex[0], vy = vertex[1];
+  const angA = Math.atan2(rayA[1] - vy, rayA[0] - vx);
+  const angB = Math.atan2(rayB[1] - vy, rayB[0] - vx);
+  let diff = ((angB - angA + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+  const start = diff >= 0 ? angA : angA + diff;
+  const end = diff >= 0 ? angA + diff : angA;
+  const sx = vx + radius * Math.cos(start), sy = vy + radius * Math.sin(start);
+  const ex = vx + radius * Math.cos(end), ey = vy + radius * Math.sin(end);
+  const mid = 0.5 * (start + end);
+  const off = radius + 30 * u;
+  const layerAttr = layer ? ` data-layer="${layer}"` : "";
+  let out = "";
+  if (Math.abs(diff) > 0.03) {
+    out += `<path d="M ${vx.toFixed(1)} ${vy.toFixed(1)} L ${sx.toFixed(1)} ${sy.toFixed(1)} A ${radius.toFixed(1)} ${radius.toFixed(1)} 0 0 1 ${ex.toFixed(1)} ${ey.toFixed(1)} Z" fill="${color}" fill-opacity="0.16"${layerAttr} />`;
+    out += `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} A ${radius.toFixed(1)} ${radius.toFixed(1)} 0 0 1 ${ex.toFixed(1)} ${ey.toFixed(1)}" fill="none" stroke="${color}" stroke-width="${(2.6 * u).toFixed(2)}" stroke-linecap="round"${layerAttr} />`;
+  }
+  out += svgPill(vx + off * Math.cos(mid), vy + off * Math.sin(mid), label, color, u, "center", layer);
+  return out;
+}
+
+function svgDot(pt, r, fill, u, layer = "") {
+  const layerAttr = layer ? ` data-layer="${layer}"` : "";
+  return `<circle cx="${pt[0].toFixed(1)}" cy="${pt[1].toFixed(1)}" r="${r.toFixed(1)}" fill="${fill}" stroke="rgba(14,14,14,0.85)" stroke-width="${(1.3 * u).toFixed(2)}"${layerAttr} />`;
+}
+
+function deriveVideoLandmarks(trackFrame, fallbackLm, handed) {
+  const lm = { ...(fallbackLm || {}) };
+  if (!trackFrame) return lm;
+  if (trackFrame.grip) lm.grip = trackFrame.grip;
+  if (trackFrame.tip) lm.clubTip = trackFrame.tip;
+  const j = trackFrame.joints || {};
+  const mid = (a, b) => (a && b ? [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])] : a || b || null);
+  const shMid = mid(j.leftShoulder, j.rightShoulder);
+  if (shMid) lm.upperSpine = j.neck ? mid(j.neck, shMid) : shMid;
+  const hipMid = mid(j.leftHip, j.rightHip);
+  if (hipMid) lm.hipMid = hipMid;
+  const kneeMid = mid(j.leftKnee, j.rightKnee);
+  if (kneeMid) lm.kneeMid = kneeMid;
+  const ankleMid = mid(j.leftAnkle, j.rightAnkle);
+  if (ankleMid) lm.ankleMid = ankleMid;
+  const leadElbow = handed === "LH" ? j.rightElbow : j.leftElbow;
+  if (leadElbow) lm.leadElbow = leadElbow;
+  return lm;
+}
+
+function renderSwingOverlaySvg(svgEl, s, posCode, isVideo, currentTime) {
+  if (!svgEl || !s) return;
+  if (!state.showMarkup && !state.showGrid) {
+    svgEl.innerHTML = "";
     return;
   }
   const w = s.width || 1080;
   const h = s.height || 1920;
-  const u = Math.max(0.6, Math.min(w, h) / 1080);
+  svgEl.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+  const crop = computeSmartCrop(s);
+  const u = Math.max(0.55, Math.min(crop.cw, crop.ch) / 960);
   const dash = `${(11 * u).toFixed(1)} ${(7 * u).toFixed(1)}`;
-  els.liveSvg.setAttribute("viewBox", `0 0 ${w} ${h}`);
   const ref = s.referenceLines || {};
+  const positions = s.positions || {};
   const track = state.trackCache[s.id] || [];
-  const tNow = els.swingVideo.currentTime || 0;
-  let cur = 0;
-  for (let i = 0; i < track.length; i++) if (track[i].t <= tNow + 0.005) cur = i;
-  const p1 = s.positions.P1.frameIndex;
-  const p4 = s.positions.P4.frameIndex;
-  const p8 = s.positions.P8.frameIndex;
+  const metricsById = Object.fromEntries((s.metrics || []).map((m) => [m.id, m]));
   const parts = [];
 
-  if (s.cameraView === "DTL" && ref.ball) {
-    const [bx, by] = ref.ball;
-    const [stx, sty] = ref.shaftPlaneTop;
-    const [shx, shy] = ref.shoulderPlaneTop;
-    parts.push(`<polygon points="${bx},${by} ${stx},${sty} ${shx},${shy}" fill="rgba(255,255,255,0.06)" />`);
-    parts.push(`<line x1="${bx}" y1="${by}" x2="${stx}" y2="${sty}" stroke="${C_PLANE}" stroke-width="${2.6 * u}" stroke-dasharray="${dash}" />`);
-    parts.push(`<line x1="${bx}" y1="${by}" x2="${shx}" y2="${shy}" stroke="${C_BACK}" stroke-width="${2.6 * u}" stroke-dasharray="${dash}" />`);
-    parts.push(`<line x1="${ref.tushLineX}" y1="${ref.tushLineYTop}" x2="${ref.tushLineX}" y2="${ref.tushLineYBot}" stroke="${C_WHITE}" stroke-opacity="0.78" stroke-width="${2.6 * u}" stroke-dasharray="${dash}" />`);
-    const [hx, hy, hw, hh] = ref.headBox;
-    parts.push(`<rect x="${hx}" y="${hy}" width="${hw}" height="${hh}" rx="${8 * u}" fill="none" stroke="rgba(245,245,245,0.68)" stroke-width="${2.0 * u}" />`);
-  } else if (s.cameraView === "FO" && ref.leadPostX !== undefined) {
-    parts.push(`<line x1="${ref.leadPostX}" y1="${ref.postYTop}" x2="${ref.leadPostX}" y2="${ref.postYBot}" stroke="${C_GOOD}" stroke-width="${2.6 * u}" stroke-dasharray="${dash}" />`);
-    parts.push(`<line x1="${ref.trailPostX}" y1="${ref.postYTop}" x2="${ref.trailPostX}" y2="${ref.postYBot}" stroke="${C_PLANE}" stroke-width="${2.6 * u}" stroke-dasharray="${dash}" />`);
-    const [hx, hy, hw, hh] = ref.headBox;
-    parts.push(`<rect x="${hx}" y="${hy}" width="${hw}" height="${hh}" rx="${8 * u}" fill="none" stroke="rgba(245,245,245,0.68)" stroke-width="${2.0 * u}" />`);
+  // 1. Alignment Grid & Golfer-Anchored Studio Guides
+  if (state.showGrid) {
+    const gx0 = crop.cx, gy0 = crop.cy, gx1 = crop.cx + crop.cw, gy1 = crop.cy + crop.ch;
+    for (const frac of [1 / 3, 2 / 3]) {
+      const vx = gx0 + crop.cw * frac;
+      const hy = gy0 + crop.ch * frac;
+      parts.push(`<line x1="${vx.toFixed(1)}" y1="${gy0.toFixed(1)}" x2="${vx.toFixed(1)}" y2="${gy1.toFixed(1)}" stroke="rgba(255,255,255,0.10)" stroke-width="${(1 * u).toFixed(2)}" />`);
+      parts.push(`<line x1="${gx0.toFixed(1)}" y1="${hy.toFixed(1)}" x2="${gx1.toFixed(1)}" y2="${hy.toFixed(1)}" stroke="rgba(255,255,255,0.10)" stroke-width="${(1 * u).toFixed(2)}" />`);
+    }
+    const p1Lm = positions.P1?.landmarks;
+    if (p1Lm) {
+      const gDash = `${(8 * u).toFixed(1)} ${(6 * u).toFixed(1)}`;
+      if (p1Lm.head) {
+        parts.push(`<line x1="${gx0.toFixed(1)}" y1="${p1Lm.head[1].toFixed(1)}" x2="${gx1.toFixed(1)}" y2="${p1Lm.head[1].toFixed(1)}" stroke="rgba(90,167,240,0.42)" stroke-dasharray="${gDash}" stroke-width="${(1.5 * u).toFixed(2)}" />`);
+      }
+      if (p1Lm.ankleMid) {
+        parts.push(`<line x1="${gx0.toFixed(1)}" y1="${p1Lm.ankleMid[1].toFixed(1)}" x2="${gx1.toFixed(1)}" y2="${p1Lm.ankleMid[1].toFixed(1)}" stroke="rgba(63,191,106,0.45)" stroke-dasharray="${gDash}" stroke-width="${(1.5 * u).toFixed(2)}" />`);
+      }
+      if (p1Lm.hipMid) {
+        parts.push(`<line x1="${p1Lm.hipMid[0].toFixed(1)}" y1="${gy0.toFixed(1)}" x2="${p1Lm.hipMid[0].toFixed(1)}" y2="${gy1.toFixed(1)}" stroke="rgba(245,245,245,0.28)" stroke-dasharray="${gDash}" stroke-width="${(1.4 * u).toFixed(2)}" />`);
+      }
+    }
   }
-  if (track.length && cur > p1) {
-    const end = Math.min(cur, p4);
-    const club = track.slice(p1, end + 1).map((f) => f.tip.join(",")).join(" ");
-    const hand = track.slice(p1, end + 1).map((f) => f.grip.join(",")).join(" ");
-    parts.push(`<polyline points="${hand}" fill="none" stroke="rgba(245,245,245,0.47)" stroke-width="${1.8 * u}" stroke-linecap="round" stroke-linejoin="round" />`);
-    parts.push(`<polyline points="${club}" fill="none" stroke="${C_BACK}" stroke-width="${3.6 * u}" stroke-linecap="round" stroke-linejoin="round" />`);
+
+  // 2. AI Telestrator Layers
+  const L = activeLayersForSwing(s);
+  if (state.showMarkup) {
+    const p1Idx = positions.P1?.frameIndex ?? 0;
+    const p4Idx = positions.P4?.frameIndex ?? 0;
+    const p7Idx = positions.P7?.frameIndex ?? 0;
+    const p8Idx = positions.P8?.frameIndex ?? 0;
+
+    let curIdx = 0;
+    let curPosCode = posCode || "P7";
+    let pInfo = positions[curPosCode] || positions.P7 || {};
+    let lm = pInfo.landmarks || {};
+
+    if (isVideo) {
+      for (let i = 0; i < track.length; i++) {
+        if (track[i].t <= (currentTime || 0) + 0.005) curIdx = i;
+      }
+      let bestDist = Infinity;
+      for (const code of POSITIONS) {
+        const pi = positions[code];
+        if (!pi) continue;
+        const d = Math.abs((pi.frameIndex ?? 0) - curIdx);
+        if (d < bestDist) {
+          bestDist = d;
+          curPosCode = code;
+          pInfo = pi;
+        }
+      }
+      lm = deriveVideoLandmarks(track[curIdx], pInfo.landmarks, s.handedness);
+    } else {
+      curIdx = pInfo.frameIndex ?? 0;
+      lm = pInfo.landmarks || {};
+    }
+
+    // Layer: plane
+    if (L.plane) {
+      if (s.cameraView === "DTL" && ref.ball && ref.shaftPlaneTop && ref.shoulderPlaneTop) {
+        const [bx, by] = ref.ball;
+        const [stx, sty] = ref.shaftPlaneTop;
+        const [shx, shy] = ref.shoulderPlaneTop;
+        parts.push(`<polygon points="${bx},${by} ${stx},${sty} ${shx},${shy}" fill="rgba(255,255,255,0.06)" data-layer="plane" />`);
+        parts.push(svgLine(bx, by, stx, sty, C_PLANE, 2.6 * u, { dash, layer: "plane" }));
+        parts.push(svgLine(bx, by, shx, shy, C_BACK, 2.6 * u, { dash, layer: "plane" }));
+        if (ref.shaftPlaneDeg !== undefined) {
+          parts.push(svgPill(bx + 16 * u, by - 58 * u, `Plane ${ref.shaftPlaneDeg}°`, C_PLANE, u, "left", "plane"));
+        }
+      } else if (s.cameraView === "FO" && ref.leadPostX !== undefined && ref.trailPostX !== undefined) {
+        const yTop = ref.postYTop ?? h * 0.28;
+        const yBot = ref.postYBot ?? h * 0.85;
+        parts.push(svgLine(ref.leadPostX, yTop, ref.leadPostX, yBot, C_GOOD, 2.6 * u, { dash, layer: "plane" }));
+        parts.push(svgLine(ref.trailPostX, yTop, ref.trailPostX, yBot, C_PLANE, 2.6 * u, { dash, layer: "plane" }));
+        parts.push(svgPill(ref.leadPostX, yBot + 24 * u, "Lead post", C_GOOD, u, "center", "plane"));
+        parts.push(svgPill(ref.trailPostX, yBot + 24 * u, "Trail post", C_PLANE, u, "center", "plane"));
+        if (ref.ballLineX !== undefined) {
+          parts.push(svgLine(ref.ballLineX, yBot - 120 * u, ref.ballLineX, yBot + 6 * u, "rgba(245,245,245,0.55)", 1.8 * u, { dash: `${(7 * u).toFixed(1)} ${(6 * u).toFixed(1)}`, shadow: false, layer: "plane" }));
+        }
+      }
+    }
+
+    // Layer: tushHead
+    if (L.tushHead) {
+      if (ref.headBox) {
+        const [hx, hy, hw, hh] = ref.headBox;
+        parts.push(`<rect x="${hx.toFixed(1)}" y="${hy.toFixed(1)}" width="${hw.toFixed(1)}" height="${hh.toFixed(1)}" rx="${(8 * u).toFixed(1)}" fill="none" stroke="rgba(0,0,0,0.32)" stroke-width="${(4.0 * u).toFixed(2)}" data-layer="tushHead" />`);
+        parts.push(`<rect x="${hx.toFixed(1)}" y="${hy.toFixed(1)}" width="${hw.toFixed(1)}" height="${hh.toFixed(1)}" rx="${(8 * u).toFixed(1)}" fill="none" stroke="rgba(245,245,245,0.72)" stroke-width="${(2.0 * u).toFixed(2)}" data-layer="tushHead" />`);
+      }
+      if (s.cameraView === "DTL" && ref.tushLineX !== undefined) {
+        const tushStatus = metricsById.tush_line?.status || "tour";
+        const tushCol = ["P5", "P6", "P7", "P8"].includes(curPosCode) ? statusColor(tushStatus) : C_WHITE;
+        parts.push(svgLine(ref.tushLineX, ref.tushLineYTop, ref.tushLineX, ref.tushLineYBot, tushCol, 2.6 * u, { dash, opacity: 0.85, layer: "tushHead" }));
+        parts.push(svgPill(ref.tushLineX - 8 * u, ref.tushLineYTop - 42 * u, "Tush line", tushCol, u, "right", "tushHead"));
+      }
+    }
+
+    // Layer: spine
+    if (L.spine && lm.hipMid && lm.upperSpine) {
+      const [curHip, curUp] = [lm.hipMid, lm.upperSpine];
+      if (s.cameraView === "DTL") {
+        if (curPosCode !== "P1" && ref.p1Spine) {
+          const [p1Hip, p1Up] = ref.p1Spine;
+          parts.push(svgLine(p1Hip[0], p1Hip[1], p1Up[0], p1Up[1], "rgba(245,245,245,0.45)", 2.2 * u, { dash: `${(8 * u).toFixed(1)} ${(6 * u).toFixed(1)}`, shadow: false, layer: "spine" }));
+        }
+        const spineCol = statusColor(pInfo.status || "solid");
+        parts.push(svgLine(curHip[0], curHip[1], curUp[0], curUp[1], C_WHITE, 3.2 * u, { layer: "spine" }));
+        const vertRef = [curHip[0], curHip[1] - 100 * u];
+        parts.push(svgLine(curHip[0], curHip[1], vertRef[0], vertRef[1], "rgba(245,245,245,0.48)", 1.8 * u, { dash: `${(7 * u).toFixed(1)} ${(6 * u).toFixed(1)}`, shadow: false, layer: "spine" }));
+        const spineDeg = (Math.atan2(Math.abs(curUp[0] - curHip[0]), Math.max(1e-3, curHip[1] - curUp[1])) * 180 / Math.PI).toFixed(1);
+        parts.push(svgAngle(curHip, vertRef, curUp, 50 * u, spineCol, `Spine ${spineDeg}°`, u, "spine"));
+
+        if ((curPosCode === "P1" || (state.focusMode && state.openMetricId === "knee_flex")) && lm.kneeMid && lm.ankleMid) {
+          parts.push(svgLine(lm.hipMid[0], lm.hipMid[1], lm.kneeMid[0], lm.kneeMid[1], C_WHITE, 2.8 * u, { opacity: 0.88, layer: "spine" }));
+          parts.push(svgLine(lm.kneeMid[0], lm.kneeMid[1], lm.ankleMid[0], lm.ankleMid[1], C_WHITE, 2.8 * u, { opacity: 0.88, layer: "spine" }));
+          const kf = metricsById.knee_flex?.value ?? 24.0;
+          parts.push(svgPill(lm.kneeMid[0] - 18 * u, lm.kneeMid[1] - 16 * u, `Knee flex ${kf}°`, C_WHITE, u, "right", "spine"));
+        }
+      } else {
+        parts.push(svgLine(curHip[0], curHip[1], curUp[0], curUp[1], C_WHITE, 3.2 * u, { layer: "spine" }));
+        if ((curPosCode === "P3" || curPosCode === "P4" || (state.focusMode && state.openMetricId === "lead_arm_top")) && lm.grip) {
+          parts.push(svgLine(curUp[0], curUp[1], lm.grip[0], lm.grip[1], C_BACK, 2.8 * u, { layer: "spine" }));
+          const wPct = metricsById.lead_arm_top?.value ?? 72.0;
+          parts.push(svgPill(0.5 * (curUp[0] + lm.grip[0]), 0.5 * (curUp[1] + lm.grip[1]) - 32 * u, `Arc width ${wPct}%`, C_BACK, u, "center", "spine"));
+        } else if ((curPosCode === "P5" || curPosCode === "P6" || (state.focusMode && state.openMetricId === "wrist_lag")) && lm.leadElbow && lm.grip && lm.clubTip) {
+          parts.push(svgLine(lm.leadElbow[0], lm.leadElbow[1], lm.grip[0], lm.grip[1], C_BACK, 2.8 * u, { layer: "spine" }));
+          const lagDeg = metricsById.wrist_lag?.value ?? 88.0;
+          parts.push(svgAngle(lm.grip, lm.leadElbow, lm.clubTip, 42 * u, C_PLANE, `Lag ${lagDeg}°`, u, "spine"));
+        } else if ((curPosCode === "P7" || (state.focusMode && state.openMetricId === "shaft_lean")) && lm.clubTip && lm.grip) {
+          const leanM = metricsById.shaft_lean || {};
+          const leanCol = statusColor(leanM.status || "solid");
+          const leanVal = Number(leanM.value ?? 4.0);
+          const leanStr = `${leanVal >= 0 ? "+" : ""}${leanVal.toFixed(1)}°`;
+          parts.push(svgLine(lm.clubTip[0], lm.clubTip[1], lm.clubTip[0], lm.clubTip[1] - 130 * u, "rgba(245,245,245,0.65)", 1.8 * u, { dash: `${(7 * u).toFixed(1)} ${(6 * u).toFixed(1)}`, shadow: false, layer: "spine" }));
+          parts.push(svgPill(lm.grip[0] + 24 * u, lm.grip[1] - 44 * u, `Shaft lean ${leanStr}`, leanCol, u, "left", "spine"));
+        }
+      }
+    }
+
+    // Layer: paths
+    if (L.paths) {
+      let backHand = null, backClub = null, downHand = null, downClub = null;
+      if (track.length) {
+        if (curIdx > p1Idx) {
+          const end = Math.min(curIdx, p4Idx, track.length - 1);
+          const slice = track.slice(p1Idx, end + 1);
+          backHand = slice.map((f) => f.grip).filter(Boolean);
+          backClub = slice.map((f) => f.tip).filter(Boolean);
+        }
+        if (curIdx > p4Idx) {
+          const end = Math.min(curIdx, track.length - 1, p8Idx + 1);
+          const slice = track.slice(p4Idx, end + 1);
+          downHand = slice.map((f) => f.grip).filter(Boolean);
+          downClub = slice.map((f) => f.tip).filter(Boolean);
+        }
+      } else if (s.arcs) {
+        if (curIdx > p1Idx && s.arcs.backswingClub?.length) {
+          const frac = Math.min(1, (curIdx - p1Idx) / Math.max(1, p4Idx - p1Idx));
+          const nH = Math.max(2, Math.round(s.arcs.backswingHand.length * frac));
+          const nC = Math.max(2, Math.round(s.arcs.backswingClub.length * frac));
+          backHand = s.arcs.backswingHand.slice(0, nH);
+          backClub = s.arcs.backswingClub.slice(0, nC);
+        }
+        if (curIdx > p4Idx && s.arcs.downswingClub?.length) {
+          const frac = Math.min(1, (curIdx - p4Idx) / Math.max(1, p8Idx + 1 - p4Idx));
+          const nH = Math.max(2, Math.round(s.arcs.downswingHand.length * frac));
+          const nC = Math.max(2, Math.round(s.arcs.downswingClub.length * frac));
+          downHand = s.arcs.downswingHand.slice(0, nH);
+          downClub = s.arcs.downswingClub.slice(0, nC);
+        }
+      } else {
+        const seq = POSITIONS.map((c) => positions[c]).filter(Boolean);
+        if (curIdx > p1Idx) {
+          const bPts = seq.filter((pi) => pi.frameIndex >= p1Idx && pi.frameIndex <= Math.min(curIdx, p4Idx));
+          backHand = bPts.map((pi) => pi.landmarks?.grip).filter(Boolean);
+          backClub = bPts.map((pi) => pi.landmarks?.clubTip).filter(Boolean);
+        }
+        if (curIdx > p4Idx) {
+          const dPts = seq.filter((pi) => pi.frameIndex >= p4Idx && pi.frameIndex <= Math.min(curIdx, p8Idx));
+          downHand = dPts.map((pi) => pi.landmarks?.grip).filter(Boolean);
+          downClub = dPts.map((pi) => pi.landmarks?.clubTip).filter(Boolean);
+        }
+      }
+
+      if (backHand?.length >= 2) parts.push(svgPoly(backHand, "rgba(245,245,245,0.45)", 1.8 * u, u, { shadow: false, layer: "paths" }));
+      if (backClub?.length >= 2) parts.push(svgPoly(backClub, C_BACK, 3.5 * u, u, { arrow: true, layer: "paths" }));
+      if (downHand?.length >= 2) parts.push(svgPoly(downHand, "rgba(245,245,245,0.45)", 1.8 * u, u, { shadow: false, layer: "paths" }));
+      if (downClub?.length >= 2) parts.push(svgPoly(downClub, C_DOWN, 3.7 * u, u, { arrow: true, layer: "paths" }));
+    }
+
+    // Layer: club
+    if (L.club) {
+      if (lm.grip && lm.clubTip) {
+        parts.push(svgLine(lm.grip[0], lm.grip[1], lm.clubTip[0], lm.clubTip[1], C_WHITE, 3.0 * u, { layer: "club" }));
+        parts.push(svgDot(lm.grip, 3.6 * u, C_WHITE, u, "club"));
+        parts.push(svgDot(lm.clubTip, 4.4 * u, C_DOWN, u, "club"));
+      }
+      if (lm.hipMid) {
+        parts.push(svgDot(lm.hipMid, 3.2 * u, C_WHITE, u, "club"));
+      }
+      if (curIdx <= p7Idx && ref.ball) {
+        parts.push(`<circle cx="${ref.ball[0].toFixed(1)}" cy="${ref.ball[1].toFixed(1)}" r="${(8 * u).toFixed(1)}" fill="none" stroke="rgba(245,245,245,0.82)" stroke-width="${(2.0 * u).toFixed(2)}" data-layer="club" />`);
+      }
+    }
   }
-  if (track.length && cur > p4) {
-    const end = Math.min(cur, Math.min(track.length - 1, p8 + 1));
-    const club = track.slice(p4, end + 1).map((f) => f.tip.join(",")).join(" ");
-    const hand = track.slice(p4, end + 1).map((f) => f.grip.join(",")).join(" ");
-    parts.push(`<polyline points="${hand}" fill="none" stroke="rgba(245,245,245,0.47)" stroke-width="${1.8 * u}" stroke-linecap="round" stroke-linejoin="round" />`);
-    parts.push(`<polyline points="${club}" fill="none" stroke="${C_DOWN}" stroke-width="${3.8 * u}" stroke-linecap="round" stroke-linejoin="round" />`);
+
+  svgEl.innerHTML = parts.join("");
+}
+
+function renderLiveVideoSvg() {
+  const s = currentSwing();
+  if (!s || viewMode() !== "video") {
+    els.liveSvg.innerHTML = "";
+    return;
   }
-  if (track[cur]) {
-    const [gx, gy] = track[cur].grip;
-    const [tx, ty] = track[cur].tip;
-    parts.push(`<line x1="${gx}" y1="${gy}" x2="${tx}" y2="${ty}" stroke="${C_WHITE}" stroke-width="${3.0 * u}" stroke-linecap="round" />`);
-    parts.push(`<circle cx="${gx}" cy="${gy}" r="${3.6 * u}" fill="${C_WHITE}" stroke="rgba(14,14,14,0.8)" stroke-width="${1.2 * u}" />`);
-    parts.push(`<circle cx="${tx}" cy="${ty}" r="${4.4 * u}" fill="${C_DOWN}" stroke="rgba(14,14,14,0.8)" stroke-width="${1.2 * u}" />`);
-  }
-  els.liveSvg.innerHTML = parts.join("");
+  renderSwingOverlaySvg(els.liveSvg, s, state.selectedPos, true, els.swingVideo.currentTime || 0);
 }
 
 // ============================================================ Bottom: P-strip & filmstrip
@@ -796,12 +1362,19 @@ function renderInspector() {
     )
     .join("");
 
-  const legend =
-    s.cameraView === "DTL"
-      ? [[C_BACK, "Backswing arc · shoulder plane"], [C_DOWN, "Downswing arc · clubhead"], [C_PLANE, "Shaft plane"], [C_WHITE, "Spine · tush line · head box"]]
-      : [[C_BACK, "Backswing arc · arc width"], [C_DOWN, "Downswing arc · clubhead"], [C_GOOD, "Lead post"], [C_PLANE, "Trail post · wrist lag"]];
+  const L = activeLayersForSwing(s);
+  const legendItems = LAYER_DEFS.map((d) => {
+    const isOn = L[d.id];
+    const desc = s.cameraView === "FO" ? d.fo : d.dtl;
+    return `<div class="legend-item clickable ${isOn ? "on" : "off"}" data-toggle-layer="${d.id}">
+      <span class="key" style="background:${d.color}"></span>
+      <span>${esc(desc)}</span>
+      <span class="state-pill">${isOn ? "On" : "Off"}</span>
+    </div>`;
+  }).join("");
 
   els.rightPanel.innerHTML = `
+    ${compareHtml}
     <div class="insp-head">
       <div class="insp-title-row"><div class="insp-title">${esc(s.title)}</div></div>
       <div class="insp-meta">${metaBits.join(" · ")}</div>
@@ -817,7 +1390,6 @@ function renderInspector() {
         <button class="icon-btn danger" id="btnDeleteSwing" title="Delete swing">${icon("trash")}</button>
       </div>
     </div>
-    ${compareHtml}
     ${refHtml}
     <details class="insp-section" open>
       <summary>${icon("chevron")}Measurements<span class="aside">${(s.metrics || []).filter((m) => m.inTourWindow).length}/${(s.metrics || []).length} in Tour window</span></summary>
@@ -827,11 +1399,35 @@ function renderInspector() {
       <summary>${icon("chevron")}Coaching<span class="aside">${(s.faults || []).length}</span></summary>
       <div class="insp-body">${coachHtml}</div>
     </details>
-    <details class="insp-section">
+    <details class="insp-section" open>
       <summary>${icon("chevron")}Overlay key</summary>
-      <div class="insp-body legend">${legend.map(([c, l]) => `<div class="legend-item"><span class="key" style="background:${c}"></span>${l}</div>`).join("")}</div>
+      <div class="insp-body legend">
+        <div class="legend-item clickable ${state.focusMode && state.showMarkup ? "on" : "off"}" id="btnInspFocus" style="border-bottom:1px solid var(--hairline);padding-bottom:7px;margin-bottom:2px">
+          <span class="key" style="background:var(--accent)"></span>
+          <span>★ Focus mode${state.focusMode && L.focusLabel ? ` · ${esc(L.focusLabel)}` : ""}</span>
+          <span class="state-pill">${state.focusMode && state.showMarkup ? "On" : "Off"}</span>
+        </div>
+        ${legendItems}
+      </div>
     </details>
   `;
+
+  $("btnInspFocus")?.addEventListener("click", () => {
+    state.focusMode = !state.focusMode;
+    if (state.focusMode) state.showMarkup = true;
+    renderStage();
+    renderInspector();
+  });
+  els.rightPanel.querySelectorAll("[data-toggle-layer]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.toggleLayer;
+      state.layers[id] = !state.layers[id];
+      state.focusMode = false;
+      state.showMarkup = true;
+      renderStage();
+      renderInspector();
+    });
+  });
 
   els.rightPanel.querySelectorAll(".meas").forEach((el) => {
     el.onclick = () => {
@@ -1018,9 +1614,29 @@ function reportHtml(r, sess) {
     .map(([v, n]) => `${n} ${v === "DTL" ? "down the line" : "face-on"}`)
     .join(" · ");
 
+  const shots = `<table class="shot-table">
+      <thead><tr><th></th><th>Shot</th><th>View</th><th>Score</th><th>Tempo</th><th>Furthest from Tour</th></tr></thead>
+      <tbody>${(r.shots || [])
+        .map((sh) => {
+          const sw = state.swings.find((x) => x.id === sh.swingId);
+          return `<tr class="${sh.excluded ? "excluded" : ""}" data-swing="${sh.swingId}">
+            <td><div class="th" style="background-image:url('${esc(sw ? rawThumb(sw) : sh.thumbnailUrl)}')"></div></td>
+            <td>${sh.shot}</td>
+            <td class="muted">${sh.view}</td>
+            <td>${sh.excluded ? "–" : `${Math.round(sh.score)} <span class="muted">${sh.grade}</span>`}</td>
+            <td>${sh.tempo}:1</td>
+            <td class="muted">${sh.excluded ? esc(sh.excludeReason) : sh.biggestMiss ? `${esc(sh.biggestMiss.name)} (z ${sh.biggestMiss.z > 0 ? "+" : ""}${sh.biggestMiss.z})` : "All inside the Tour window"}</td>
+          </tr>`;
+        })
+        .join("")}</tbody></table>`;
+
   if (!r.includedCount) {
-    return `<div class="report"><h1>${esc(r.name)}</h1><p class="r-sub">${fmtDate(r.createdAt)}</p>
-      <p class="headline">${busy ? "Swings are still being analyzed — the report fills in as they finish." : esc(o.headline)}</p></div>`;
+    const excludedNote = !busy && (r.shots || []).length
+      ? `<p class="h2-sub">All ${r.shots.length} swings were left out due to tracking or timing checks. Click any swing below to inspect or re-analyze it.</p>
+         <h2>Swing by swing <span class="count">${r.shotCount}</span></h2>${shots}`
+      : "";
+    return `<div class="report"><h1>${esc(r.name)}</h1><p class="r-sub">${fmtDate(r.createdAt)}${r.shotCount ? ` · ${r.shotCount} swings` : ""}</p>
+      <p class="headline">${busy ? "Swings are still being analyzed — the report fills in as they finish." : esc(o.headline)}</p>${excludedNote}</div>`;
   }
 
   const trend = o.trend || {};
@@ -1103,22 +1719,6 @@ function reportHtml(r, sess) {
       </div>`
     )
     .join("");
-
-  const shots = `<table class="shot-table">
-      <thead><tr><th></th><th>Shot</th><th>View</th><th>Score</th><th>Tempo</th><th>Furthest from Tour</th></tr></thead>
-      <tbody>${(r.shots || [])
-        .map((sh) => {
-          const sw = state.swings.find((x) => x.id === sh.swingId);
-          return `<tr class="${sh.excluded ? "excluded" : ""}" data-swing="${sh.swingId}">
-            <td><div class="th" style="background-image:url('${esc(sw ? rawThumb(sw) : sh.thumbnailUrl)}')"></div></td>
-            <td>${sh.shot}</td>
-            <td class="muted">${sh.view}</td>
-            <td>${sh.excluded ? "–" : `${Math.round(sh.score)} <span class="muted">${sh.grade}</span>`}</td>
-            <td>${sh.tempo}:1</td>
-            <td class="muted">${sh.excluded ? esc(sh.excludeReason) : sh.biggestMiss ? `${esc(sh.biggestMiss.name)} (z ${sh.biggestMiss.z > 0 ? "+" : ""}${sh.biggestMiss.z})` : "All inside the Tour window"}</td>
-          </tr>`;
-        })
-        .join("")}</tbody></table>`;
 
   const plan = (r.practicePlan || [])
     .map(
@@ -1628,29 +2228,74 @@ function setDrawTool(tool) {
   redrawManualCanvas();
 }
 
-els.btnExportFrame.addEventListener("click", () => {
+els.btnExportFrame.addEventListener("click", async () => {
   const s = currentSwing();
   if (!s) return;
   const w = s.width || 1080;
   const h = s.height || 1920;
+  const crop = computeSmartCrop(s);
+  const ew = Math.round(crop.cw);
+  const eh = Math.round(crop.ch);
   const c = document.createElement("canvas");
-  c.width = w;
-  c.height = h;
+  c.width = ew;
+  c.height = eh;
   const ctx = c.getContext("2d");
-  ctx.drawImage(viewMode() === "video" ? els.swingVideo : els.freezeImg, 0, 0, w, h);
-  (state.drawingsByKey[drawingKey()] || []).forEach((sh) => drawSingleShape(ctx, w, h, sh));
+
+  const srcEl = viewMode() === "video" ? els.swingVideo : els.freezeImg;
+  const srcW = (viewMode() === "video" ? els.swingVideo.videoWidth : els.freezeImg.naturalWidth) || w;
+  const srcH = (viewMode() === "video" ? els.swingVideo.videoHeight : els.freezeImg.naturalHeight) || h;
+  ctx.drawImage(
+    srcEl,
+    (crop.cx / w) * srcW,
+    (crop.cy / h) * srcH,
+    (crop.cw / w) * srcW,
+    (crop.ch / h) * srcH,
+    0,
+    0,
+    ew,
+    eh
+  );
+
+  if ((state.showMarkup || state.showGrid) && els.liveSvg.innerHTML.trim()) {
+    try {
+      const svgClone = els.liveSvg.cloneNode(true);
+      svgClone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+      svgClone.setAttribute("viewBox", `${crop.cx} ${crop.cy} ${crop.cw} ${crop.ch}`);
+      svgClone.setAttribute("width", String(ew));
+      svgClone.setAttribute("height", String(eh));
+      const blob = new Blob([svgClone.outerHTML], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      await new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          ctx.drawImage(img, 0, 0, ew, eh);
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          resolve();
+        };
+        img.src = url;
+      });
+    } catch (e) {
+      console.warn("SVG export composite failed", e);
+    }
+  }
+
+  (state.drawingsByKey[drawingKey()] || []).forEach((sh) => drawSingleShape(ctx, ew, eh, sh));
   // Discreet caption, bottom-left
   const p = s.positions[state.selectedPos];
-  const fs = Math.round(Math.min(w, h) / 34);
+  const fs = Math.round(Math.min(ew, eh) / 34);
   const label = viewMode() === "video" ? `${s.title} · ${els.swingVideo.currentTime.toFixed(2)}s` : `${s.title} · ${state.selectedPos} ${p.name} · ${p.grade} ${Math.round(p.score)}`;
   ctx.font = `600 ${fs}px -apple-system, sans-serif`;
   ctx.shadowColor = "rgba(0,0,0,0.7)";
   ctx.shadowBlur = fs * 0.4;
   ctx.fillStyle = "rgba(255,255,255,0.92)";
-  ctx.fillText(label, fs, h - fs * 1.4);
+  ctx.fillText(label, fs, eh - fs * 1.4);
   ctx.font = `500 ${Math.round(fs * 0.7)}px -apple-system, sans-serif`;
   ctx.fillStyle = "rgba(255,255,255,0.6)";
-  ctx.fillText("Grooved", fs, h - fs * 0.5);
+  ctx.fillText("Grooved", fs, eh - fs * 0.5);
 
   const filename = `${s.title.replace(/\s+/g, "_")}_${viewMode() === "video" ? "video" : state.selectedPos}.png`;
   const dataUrl = c.toDataURL("image/png");
@@ -1768,9 +2413,31 @@ document.querySelectorAll(".segmented").forEach((seg) => {
     });
   });
 });
+els.btnToggleCrop.addEventListener("click", () => {
+  state.autoCrop = !state.autoCrop;
+  renderStage();
+  renderInspector();
+});
+els.btnToggleGrid.addEventListener("click", () => {
+  state.showGrid = !state.showGrid;
+  renderStage();
+  renderInspector();
+});
 els.btnToggleMarkup.addEventListener("click", () => {
   state.showMarkup = !state.showMarkup;
   renderStage();
+  renderInspector();
+});
+els.btnLayerMenu.addEventListener("click", (e) => {
+  e.stopPropagation();
+  state.layerMenuOpen = !state.layerMenuOpen;
+  els.layerPopover.classList.toggle("hidden", !state.layerMenuOpen);
+});
+document.addEventListener("click", (e) => {
+  if (state.layerMenuOpen && els.layerMenuWrap && !els.layerMenuWrap.contains(e.target)) {
+    state.layerMenuOpen = false;
+    els.layerPopover.classList.add("hidden");
+  }
 });
 document.querySelectorAll("[data-tool]").forEach((b) => b.addEventListener("click", () => setDrawTool(b.dataset.tool)));
 document.querySelectorAll(".swatch").forEach((d) =>
@@ -1821,6 +2488,15 @@ window.addEventListener("keydown", (e) => {
   if (key === "c") return setModule("compare");
   if (key === "r") return setModule("report");
   if (key === "o") return els.btnToggleMarkup.click();
+  if (key === "z") return els.btnToggleCrop.click();
+  if (key === "x") return els.btnToggleGrid.click();
+  if (key === "f") {
+    state.focusMode = !state.focusMode;
+    if (state.focusMode) state.showMarkup = true;
+    renderStage();
+    renderInspector();
+    return;
+  }
   if (key === "escape") return setDrawTool("none");
   if (state.module === "library" || state.module === "report") return;
 

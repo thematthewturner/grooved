@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Grooved</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=1.1.1" />
 </head>
 <body>
   <!-- Line icon set (24px grid, 1.6 stroke) -->
@@ -38,6 +38,8 @@
       <symbol id="i-x" viewBox="0 0 24 24"><path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /></symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" /></symbol>
       <symbol id="i-flag" viewBox="0 0 24 24"><path d="M6 20.5V4M6 4.5h11l-2.5 4 2.5 4H6" /></symbol>
+      <symbol id="i-crop" viewBox="0 0 24 24"><path d="M6.5 3.5v14h14" /><path d="M3.5 6.5h14v14" /></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="17" height="17" rx="2" /><path d="M9.2 3.5v17M14.8 3.5v17M3.5 9.2h17M3.5 14.8h17" /></symbol>
     </defs>
   </svg>
 
@@ -110,7 +112,13 @@
               <button data-value="video" title="Slow-motion video"><svg class="icon"><use href="#i-video" /></svg>Video</button>
             </div>
             <span class="divider"></span>
-            <button class="icon-btn active" id="btnToggleMarkup" title="AI overlays (O)"><svg class="icon"><use href="#i-layers" /></svg></button>
+            <button class="icon-btn on" id="btnToggleCrop" title="Auto-crop & normalize golfer (Z)"><svg class="icon"><use href="#i-crop" /></svg></button>
+            <button class="icon-btn" id="btnToggleGrid" title="Alignment grid (X)"><svg class="icon"><use href="#i-grid" /></svg></button>
+            <div class="layer-menu-wrap" id="layerMenuWrap">
+              <button class="icon-btn on" id="btnToggleMarkup" title="AI overlays (O)"><svg class="icon"><use href="#i-layers" /></svg></button>
+              <button class="layer-caret" id="btnLayerMenu" title="Choose AI overlay paths"><svg class="icon sm"><use href="#i-chevron" /></svg></button>
+              <div class="layer-popover hidden" id="layerPopover"></div>
+            </div>
             <span class="divider"></span>
             <div class="tool-group" id="drawTools">
               <button class="icon-btn active" data-tool="none" title="Select"><svg class="icon"><use href="#i-cursor" /></svg></button>
@@ -134,14 +142,19 @@
           <div class="canvas-viewport" id="canvasViewport">
             <figure class="media-frame" id="primaryWrap">
               <figcaption class="frame-chip hidden" id="primaryChip"></figcaption>
-              <img id="freezeImg" alt="" />
-              <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
-              <svg id="liveSvg" class="overlay-svg hidden" preserveAspectRatio="xMidYMid meet"></svg>
+              <div class="crop-stage" id="primaryStage">
+                <img id="freezeImg" alt="" />
+                <video id="swingVideo" class="hidden" playsinline preload="auto"></video>
+                <svg id="liveSvg" class="overlay-svg" preserveAspectRatio="none"></svg>
+              </div>
               <canvas id="drawCanvas" class="draw-canvas passthrough"></canvas>
             </figure>
             <figure class="media-frame hidden" id="compareWrap">
               <figcaption class="frame-chip" id="compareChip"></figcaption>
-              <img id="compareImg" alt="" />
+              <div class="crop-stage" id="compareStage">
+                <img id="compareImg" alt="" />
+                <svg id="compareSvg" class="overlay-svg" preserveAspectRatio="none"></svg>
+              </div>
             </figure>
           </div>
 
@@ -186,6 +199,6 @@
   <div class="tooltip hidden" id="tooltip" role="tooltip"></div>
   <input type="file" id="fileInput" accept="video/mp4,video/quicktime,.mov,.mp4,.m4v" multiple class="hidden" />
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=1.1.1"></script>
 </body>
 </html>

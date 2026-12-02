@@ -20,6 +20,7 @@ from norms import (
     REFERENCES,
     SCORING_VERSION,
     TOUR_WINDOW_Z,
+    infer_club_from_text,
     is_plausible,
     metric_z,
     norm_payload,
@@ -87,14 +88,32 @@ def _window_text(lo: float, hi: float, unit: str) -> str:
 # Shot screening
 # --------------------------------------------------------------------------------------
 
+def _shot_club_class(rec: Dict[str, Any]) -> str:
+    if rec.get("clubClass"):
+        return str(rec["clubClass"])
+    cls, _ = infer_club_from_text(rec.get("club") or rec.get("originalFilename"))
+    return cls
+
+
 def _screen_shots(shots: List[Tuple[int, Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
-    """Flags tracking failures (>= 2 physically implausible metric values) per swing id."""
+    """Flags tracking failures (>= 2 implausible metrics OR physically impossible swing timing) per swing id."""
     screened: Dict[str, Dict[str, Any]] = {}
     for _, rec in shots:
         bad = [m["id"] for m in rec.get("metrics", []) if not is_plausible(m["id"], m.get("value"))]
+        tempo = rec.get("tempo") or {}
+        bs = float(tempo.get("backswingSec", 0.7))
+        ds = float(tempo.get("downswingSec", 0.25))
+        bad_timing = bs < 0.30 or ds < 0.12
+        excluded = len(bad) >= 2 or bad_timing
+        if bad_timing:
+            reason = f"Tracking failure (swing timing {bs:.2f}s / {ds:.2f}s outside full-swing bounds)"
+        elif len(bad) >= 2:
+            reason = f"Tracking failure ({', '.join(bad)} outside physical limits)"
+        else:
+            reason = ""
         screened[rec["id"]] = {
-            "excluded": len(bad) >= 2,
-            "reason": f"Tracking failure ({', '.join(bad)} outside physical limits)" if len(bad) >= 2 else "",
+            "excluded": excluded,
+            "reason": reason,
             "implausible": set(bad),
         }
     return screened
@@ -113,10 +132,15 @@ def _metric_stats(view: str, shots: List[Tuple[int, Dict[str, Any]]], screened: 
                 metric_order.append(m["id"])
                 meta[m["id"]] = {"label": m["label"], "unit": m["unit"], "position": m["position"]}
 
+    # Determine dominant/uniform club class in this view for display bands
+    view_clubs = [_shot_club_class(rec) for _, rec in shots if not screened[rec["id"]]["excluded"]]
+    unique_clubs = set(view_clubs)
+    display_club = next(iter(unique_clubs)) if len(unique_clubs) == 1 else None
+
     out: List[Dict[str, Any]] = []
     for mid in metric_order:
         try:
-            norm = norm_payload(mid)
+            norm = norm_payload(mid, display_club)
         except KeyError:
             continue
         rows: List[Dict[str, Any]] = []
@@ -131,23 +155,32 @@ def _metric_stats(view: str, shots: List[Tuple[int, Dict[str, Any]]], screened: 
                 reason = "tracking"
             elif mid in scr["implausible"]:
                 reason = "tracking"
-            rows.append({"shot": shot_no, "swingId": rec["id"], "value": round(val, 3), "excluded": bool(reason), "reason": reason})
+            rows.append({
+                "shot": shot_no,
+                "swingId": rec["id"],
+                "value": round(val, 3),
+                "clubClass": _shot_club_class(rec),
+                "excluded": bool(reason),
+                "reason": reason,
+            })
 
-        # Robust outlier rejection on the remaining values (Iglewicz & Hoaglin modified z-score)
-        kept = [r for r in rows if not r["excluded"]]
-        if len(kept) >= 5:
-            med = _median([r["value"] for r in kept])
-            mad = _median([abs(r["value"] - med) for r in kept])
-            if mad > 1e-9:
-                for r in kept:
-                    if abs(0.6745 * (r["value"] - med) / mad) > OUTLIER_MODIFIED_Z:
-                        r["excluded"], r["reason"] = True, "outlier"
-
+        # Compute club-aware z-scores before outlier rejection (so mixed irons + drivers
+        # aren't falsely rejected as outliers just for having different address posture)
         for r in rows:
-            z = metric_z(mid, r["value"])
+            z = metric_z(mid, r["value"], r["clubClass"])
             r["z"] = round(z, 2)
             r["score"] = score_from_z(z)
             r["inWindow"] = abs(z) <= TOUR_WINDOW_Z
+
+        # Robust outlier rejection on club-normalized z-scores (Iglewicz & Hoaglin modified z-score)
+        kept = [r for r in rows if not r["excluded"]]
+        if len(kept) >= 5:
+            med = _median([r["z"] for r in kept])
+            mad = _median([abs(r["z"] - med) for r in kept])
+            if mad > 1e-9:
+                for r in kept:
+                    if abs(0.6745 * (r["z"] - med) / mad) > OUTLIER_MODIFIED_Z:
+                        r["excluded"], r["reason"] = True, "outlier"
 
         used = [r for r in rows if not r["excluded"]]
         unit = meta[mid]["unit"]
@@ -174,23 +207,28 @@ def _metric_stats(view: str, shots: List[Tuple[int, Dict[str, Any]]], screened: 
             continue
 
         xs = [r["value"] for r in used]
+        zs = [r["z"] for r in used]
         n = len(xs)
         mean, sd = _mean(xs), _sd(xs)
-        z_mean = metric_z(mid, mean)
+        z_mean = _mean(zs)
+        z_sd = _sd(zs) if n >= 2 else 0.0
         hits = sum(1 for r in used if r["inWindow"])
         hit_rate = hits / n
         mean_score = _mean([r["score"] for r in used])
-        z_spread = sd / norm["sd"] if n >= 2 else 0.0
+        # Use club-normalized z_sd when clubs are mixed so iron+driver spine changes don't inflate spread
+        z_spread = z_sd if len(unique_clubs) > 1 else (sd / norm["sd"] if n >= 2 else 0.0)
         ci: Optional[Tuple[float, float]] = None
+        ci_z: Optional[Tuple[float, float]] = None
         if n >= 3:
             half = _t95(n - 1) * sd / math.sqrt(n)
             ci = (mean - half, mean + half)
+            half_z = _t95(n - 1) * z_sd / math.sqrt(n)
+            ci_z = (z_mean - half_z, z_mean + half_z)
 
-        lo, hi = norm["lo"], norm["hi"]
-        if ci and norm["penalize"] == "high":
-            systematic = ci[0] > hi
-        elif ci:
-            systematic = ci[0] > hi or ci[1] < lo
+        if ci_z and norm["penalize"] == "high":
+            systematic = ci_z[0] > TOUR_WINDOW_Z
+        elif ci_z:
+            systematic = ci_z[0] > TOUR_WINDOW_Z or ci_z[1] < -TOUR_WINDOW_Z
         else:
             systematic = False
 
@@ -364,18 +402,51 @@ def build_session_report(session: Dict[str, Any], shots: List[Tuple[int, Dict[st
             "downswingSec": round(_mean([r["tempo"]["downswingSec"] for _, r in included]), 3),
         }
 
-    series = [{"shot": n, "swingId": r["id"], "score": r["overallScore"]} for n, r in included]
+    series = [{"shot": n, "swingId": r["id"], "score": r["overallScore"], "view": r["cameraView"]} for n, r in included]
     trend: Dict[str, Any] = {"label": "n/a", "series": series}
     if len(series) >= 6:
-        third = max(2, len(series) // 3)
-        early = _mean([p["score"] for p in series[:third]])
-        late = _mean([p["score"] for p in series[-third:]])
-        delta = late - early
+        # Compute trend within each camera view so switching from DTL to FO mid-session
+        # never creates a false "Faded" drop from comparing different metric sets!
+        view_means: Dict[str, float] = {}
+        view_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for p in series:
+            view_groups.setdefault(p["view"], []).append(p)
+        for v, grp in view_groups.items():
+            view_means[v] = _mean([p["score"] for p in grp])
+
+        if len(view_groups) == 1:
+            third = max(2, len(series) // 3)
+            early = _mean([p["score"] for p in series[:third]])
+            late = _mean([p["score"] for p in series[-third:]])
+            delta = late - early
+            slope = _ols_slope([p["shot"] for p in series], [p["score"] for p in series])
+        else:
+            # Average the within-view early->late delta weighted by shot count in each view
+            deltas_w: List[Tuple[float, int]] = []
+            slopes_w: List[Tuple[float, int]] = []
+            per_view_trend: Dict[str, Dict[str, Any]] = {}
+            for v, grp in view_groups.items():
+                if len(grp) >= 4:
+                    th = max(2, len(grp) // 3)
+                    e_v = _mean([p["score"] for p in grp[:th]])
+                    l_v = _mean([p["score"] for p in grp[-th:]])
+                    d_v = l_v - e_v
+                    sl_v = _ols_slope(list(range(len(grp))), [p["score"] for p in grp])
+                    deltas_w.append((d_v, len(grp)))
+                    slopes_w.append((sl_v, len(grp)))
+                    per_view_trend[v] = {"early": round(e_v, 1), "late": round(l_v, 1), "delta": round(d_v, 1)}
+            tot_w = sum(w for _, w in deltas_w)
+            delta = sum(d * w for d, w in deltas_w) / tot_w if tot_w else 0.0
+            slope = sum(s * w for s, w in slopes_w) / tot_w if tot_w else 0.0
+            early = session_score - 0.5 * delta
+            late = session_score + 0.5 * delta
+            trend["perView"] = per_view_trend
+
         trend.update({
             "early": round(early, 1),
             "late": round(late, 1),
             "delta": round(delta, 1),
-            "slopePerShot": round(_ols_slope([p["shot"] for p in series], [p["score"] for p in series]), 2),
+            "slopePerShot": round(slope, 2),
             "label": "improved" if delta >= 4 else ("faded" if delta <= -4 else "steady"),
         })
 
@@ -417,7 +488,8 @@ def build_session_report(session: Dict[str, Any], shots: List[Tuple[int, Dict[st
 
     # ---- Priorities ----
     candidates = [s for s in graded if s["class"] in ("systematic", "tendency", "inconsistent") or s["meanScore"] < 78]
-    candidates = [s for s in candidates if s["id"] not in {x["metricId"] for x in strengths}]
+    strength_keys = {(x["view"], x["metricId"]) for x in strengths}
+    candidates = [s for s in candidates if (s["view"], s["id"]) not in strength_keys]
     candidates.sort(key=_priority_rank_score, reverse=True)
     priorities = [_priority_item(s, i + 1) for i, s in enumerate(candidates[:2])]
     watch = [{

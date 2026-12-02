@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Tuple
 
 from PIL import Image, ImageDraw, ImageFont
 
-RENDER_VERSION = 2
+RENDER_VERSION = 3
 
 # Studio palette (RGB) — matches the app accent; status colors match the UI
 C_BACK = (90, 167, 240)    # backswing path, shoulder plane, arc width
@@ -336,7 +336,9 @@ def render_annotated_freeze_frames(
             _label(draw, (trail_x, y_bot + 26 * u), "Trail post", font, C_PLANE, center=True)
 
             bx = ref["ballLineX"] * S
-            _dashed(draw, (bx, y_bot - 120 * u), (bx, y_bot + 6 * u), (245, 245, 245, 150), 1.8 * u, 7 * u, 6 * u, shadow=False)
+            by = ref["ball"][1] * S
+            ball_line_bot = max(y_bot + 6 * u, by)
+            _dashed(draw, (bx, min(y_bot - 120 * u, by - 120 * u)), (bx, ball_line_bot), (245, 245, 245, 150), 1.8 * u, 7 * u, 6 * u, shadow=False)
 
             _head_box(draw, ref["headBox"], S, u)
             _line(draw, [lm["hipMid"], lm["upperSpine"]], (245, 245, 245, 235), 3.2 * u)
